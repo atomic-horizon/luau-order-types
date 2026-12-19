@@ -97,7 +97,7 @@ struct ConstraintSolver
     std::vector<NotNull<Constraint>> constraints;
     NotNull<DenseHashMap<Scope*, TypeId>> scopeToFunction;
     NotNull<Scope> rootScope;
-    ModulePtr module; // Clip with DebugLuauCyclicRequireTypeInference
+    ModulePtr module; // Clip with LuauCyclicRequireTypeInference
     // Used for solver-scoped errors not attributable to a specific constraint
     // (e.g. ConstraintSolvingIncompleteError, time limits).
     std::shared_ptr<ModuleName> representativeModuleName;
@@ -119,19 +119,19 @@ struct ConstraintSolver
     std::vector<NotNull<const Constraint>> unsolvedConstraints;
 
     // Memoized instantiations of type aliases.
-    DenseHashMap<InstantiationSignature, TypeId, HashInstantiationSignature> instantiatedAliases{{}};
+    DenseHashMap<InstantiationSignature, TypeId, HashInstantiationSignature> instantiatedAliases;
     // Breadcrumbs for where a free type's upper bound was expanded. We use
     // these to provide more helpful error messages when a free type is solved
     // as never unexpectedly.
-    DenseHashMap<TypeId, std::vector<std::pair<Location, TypeId>>> upperBoundContributors{nullptr};
+    DenseHashMap<TypeId, std::vector<std::pair<Location, TypeId>>> upperBoundContributors;
 
     // Irreducible/uninhabited type functions or type pack functions.
-    DenseHashSet<const void*> uninhabitedTypeFunctions{{}};
+    DenseHashSet<const void*> uninhabitedTypeFunctions;
 
-    DenseHashMap<SubtypeConstraintRecord, Constraint*, HashSubtypeConstraintRecord> seenConstraints{{}};
+    DenseHashMap<SubtypeConstraintRecord, Constraint*, HashSubtypeConstraintRecord> seenConstraints;
 
     // The set of types that will definitely be unchanged by generalization.
-    DenseHashSet<TypeId> generalizedTypes_{nullptr};
+    DenseHashSet<TypeId> generalizedTypes_;
     const NotNull<DenseHashSet<TypeId>> generalizedTypes{&generalizedTypes_};
 
     // Recorded errors that take place within the solver.
@@ -143,7 +143,8 @@ struct ConstraintSolver
     DcrLogger* logger;
     TypeCheckLimits limits;
 
-    DenseHashMap<TypeId, const Constraint*> typeFunctionsToFinalize{nullptr};
+    DenseHashMap<TypeId, const Constraint*> typeFunctionsToFinalize;
+    DenseHashMap<TypeId, const Constraint*> typeAliasesToExpand;
 
     explicit ConstraintSolver(
         NotNull<Normalizer> normalizer,
@@ -200,13 +201,19 @@ private:
 
     void generalizeOneType(TypeId ty);
 
-    // Clip with LuauRemoveConstraintSolverEmplace
-    template<typename T, typename... Args>
-    void DEPRECATED_emplace(NotNull<const Constraint> constraint, TypeId ty, Args&&... args);
+    // If indexing is successful, returns the resulting type and whether the type came out of an indexer
+    std::optional<std::pair<TypeId, bool>> lookupTablePropHelper(
+        NotNull<const Constraint> constraint,
+        TypeId subjectType,
+        const std::string& propName,
+        ValueContext context,
+        TypeIds& blockedTypes,
+        DenseHashMap<TypeId, std::optional<std::pair<TypeId, bool>>>& cache,
+        bool inConditional,
+        bool suppressSimplification,
+        const Location* location
+    );
 
-    // Clip with LuauRemoveConstraintSolverEmplace
-    template<typename T, typename... Args>
-    void DEPRECATED_emplace(NotNull<const Constraint> constraint, TypePackId tp, Args&&... args);
 
 public:
     /** Attempt to dispatch a constraint.  Returns true if it was successful. If
@@ -218,13 +225,11 @@ public:
     bool tryDispatch(const SubtypeConstraint& c, NotNull<const Constraint> constraint);
     bool tryDispatch(const PackSubtypeConstraint& c, NotNull<const Constraint> constraint);
     bool tryDispatch(const GeneralizationConstraint& c, NotNull<const Constraint> constraint);
-    bool tryDispatch(const IterableConstraint& c, NotNull<const Constraint> constraint, bool force);
+    bool tryDispatch(const IterableConstraint& c, NotNull<const Constraint> constraint);
     bool tryDispatch(const NameConstraint& c, NotNull<const Constraint> constraint);
     bool tryDispatch(const TypeAliasExpansionConstraint& c, NotNull<const Constraint> constraint);
-    bool tryDispatch(const FunctionCallConstraint& c, NotNull<const Constraint> constraint, bool force);
-    bool tryDispatch(const FunctionCheckConstraint& c, NotNull<const Constraint> constraint, bool force);
-    // Clip with LuauRemovePrimitiveTypeConstraint
-    bool DEPRECATED_tryDispatch(const DEPRECATED_PrimitiveTypeConstraint& c, NotNull<const Constraint> constraint);
+    bool tryDispatch(const FunctionCallConstraint& c, NotNull<const Constraint> constraint);
+    bool tryDispatch(const FunctionCheckConstraint& c, NotNull<const Constraint> constraint);
     bool tryDispatch(const HasPropConstraint& c, NotNull<const Constraint> constraint);
     bool tryDispatch(const TypeInstantiationConstraint& c, NotNull<const Constraint> constraint);
 
@@ -234,7 +239,7 @@ public:
         TypeId subjectType,
         TypeId indexType,
         TypeId resultType,
-        Set<TypeId>& seen
+        DenseHashSet<TypeId>& seen
     );
     bool tryDispatch(const HasIndexerConstraint& c, NotNull<const Constraint> constraint);
 
@@ -242,17 +247,17 @@ public:
     bool tryDispatch(const AssignIndexConstraint& c, NotNull<const Constraint> constraint);
     bool tryDispatch(const UnpackConstraint& c, NotNull<const Constraint> constraint);
     bool tryDispatch(const ReduceConstraint& c, NotNull<const Constraint> constraint, bool force);
-    bool tryDispatch(const ReducePackConstraint& c, NotNull<const Constraint> constraint, bool force);
+    bool tryDispatch(const ReducePackConstraint& c, NotNull<const Constraint> constraint);
     bool tryDispatch(const EqualityConstraint& c, NotNull<const Constraint> constraint);
 
     bool tryDispatch(const SimplifyConstraint& c, NotNull<const Constraint> constraint, bool force);
 
     bool tryDispatch(const PushFunctionTypeConstraint& c, NotNull<const Constraint> constraint);
-    bool tryDispatch(const PushTypeConstraint& c, NotNull<const Constraint> constraint, bool force);
+    bool tryDispatch(const PushTypeConstraint& c, NotNull<const Constraint> constraint);
 
     // for a, ... in some_table do
     // also handles __iter metamethod
-    bool tryDispatchIterableTable(TypeId iteratorTy, const IterableConstraint& c, NotNull<const Constraint> constraint, bool force);
+    bool tryDispatchIterableTable(TypeId iteratorTy, const IterableConstraint& c, NotNull<const Constraint> constraint);
 
     // for a, ... in next_function, t, ... do
     bool tryDispatchIterableFunction(TypeId nextTy, TypeId tableTy, const IterableConstraint& c, NotNull<const Constraint> constraint);
@@ -262,18 +267,9 @@ public:
         TypeId subjectType,
         const std::string& propName,
         ValueContext context,
-        bool inConditional = false,
-        bool suppressSimplification = false
-    );
-
-    TablePropLookupResult lookupTableProp(
-        NotNull<const Constraint> constraint,
-        TypeId subjectType,
-        const std::string& propName,
-        ValueContext context,
         bool inConditional,
         bool suppressSimplification,
-        Set<TypeId>& seen
+        const Location* location = nullptr
     );
 
     /**
@@ -335,7 +331,7 @@ public:
      **/
     NotNull<Constraint> pushConstraint(NotNull<Scope> scope, const Location& location, ConstraintV cv, std::shared_ptr<ModuleName> moduleName);
 
-    // Clip with DebugLuauCyclicRequireTypeInference
+    // Clip with LuauCyclicRequireTypeInference
     NotNull<Constraint> DEPRECATED_pushConstraint(NotNull<Scope> scope, const Location& location, ConstraintV cv);
 
     /**
@@ -351,7 +347,7 @@ public:
 
     void reportError(TypeErrorData&& data, const Location& location, const ModuleName& errorModule);
 
-    // Clip with DebugLuauCyclicRequireTypeInference
+    // Clip with LuauCyclicRequireTypeInference
     TypeId DEPRECATED_resolveModule(const ModuleInfo& info, const Location& location);
     void DEPRECATED_reportError(TypeErrorData&& data, const Location& location);
     void DEPRECATED_reportError(TypeError e);
@@ -398,9 +394,14 @@ public:
      * At the time of writing, this pertains only to type functions.
      * @param subst the substitution that was applied
      **/
-    void reproduceConstraints(NotNull<Scope> scope, const Location& location, const Substitution& subst, const std::shared_ptr<ModuleName>& moduleName);
+    void reproduceConstraints(
+        NotNull<Scope> scope,
+        const Location& location,
+        const Substitution& subst,
+        const std::shared_ptr<ModuleName>& moduleName
+    );
 
-    // Clip with DebugLuauCyclicRequireTypeInference
+    // Clip with LuauCyclicRequireTypeInference
     void DEPRECATED_reproduceConstraints(NotNull<Scope> scope, const Location& location, const Substitution& subst);
 
     TypeId simplifyIntersection(NotNull<Scope> scope, Location location, TypeId left, TypeId right);

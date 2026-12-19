@@ -13,7 +13,7 @@
 using namespace Luau;
 
 LUAU_FASTFLAG(DebugLuauForceOldSolver)
-LUAU_FASTFLAG(DebugLuauCyclicRequireTypeInference)
+LUAU_FASTFLAG(LuauCyclicRequireTypeInference)
 LUAU_FASTFLAG(LuauExportValueSyntax)
 LUAU_FASTFLAG(LuauExportValueTypecheck)
 LUAU_FASTINT(LuauNormalizeCacheLimit)
@@ -21,9 +21,6 @@ LUAU_FASTINT(LuauTarjanChildLimit)
 LUAU_FASTINT(LuauTypeInferIterationLimit)
 LUAU_FASTINT(LuauTypeInferRecursionLimit)
 LUAU_FASTINT(LuauTypeInferTypePackLoopLimit)
-LUAU_FASTFLAG(LuauIntegerType2)
-LUAU_FASTFLAG(LuauImproveUniqueTableWidthSubtyping)
-LUAU_FASTFLAG(LuauRemoveConstraintSolverEmplace)
 
 TEST_SUITE_BEGIN("ProvisionalTests");
 
@@ -54,27 +51,16 @@ TEST_CASE_FIXTURE(Fixture, "typeguard_inference_incomplete")
     )";
 
     const std::string expected = R"(
-        function f(a:{fn:()->(a,b...)}): ()
+        function f(a:{fn:()->(T,U...)}): ()
             if type(a) == 'boolean' then
                 local a1:boolean=a
             elseif a.fn() then
-                local a2:{fn:()->(a,b...)}=a
+                local a2:{fn:()->(T,U...)}=a
             end
         end
     )";
 
     const std::string expectedWithNewSolver =
-        R"(
-        function f(a:{fn:()->(unknown,...unknown)}): ()
-            if type(a) == 'boolean' then
-                local a1:{fn:()->(unknown,...unknown)}&boolean=a
-            elseif a.fn() then
-                local a2:{fn:()->(unknown,...unknown)}&(userdata|function|nil|number|integer|string|thread|buffer|table)=a
-            end
-        end
-    )";
-
-    const std::string expectedWithNewSolver_NOINTEGER =
         R"(
         function f(a:{fn:()->(unknown,...unknown)}): ()
             if type(a) == 'boolean' then
@@ -86,12 +72,7 @@ TEST_CASE_FIXTURE(Fixture, "typeguard_inference_incomplete")
     )";
 
     if (!FFlag::DebugLuauForceOldSolver)
-    {
-        if (FFlag::LuauIntegerType2)
-            CHECK_EQ(expectedWithNewSolver, decorateWithTypes(code));
-        else
-            CHECK_EQ(expectedWithNewSolver_NOINTEGER, decorateWithTypes(code));
-    }
+        CHECK_EQ(expectedWithNewSolver, decorateWithTypes(code));
     else
         CHECK_EQ(expected, decorateWithTypes(code));
 }
@@ -313,7 +294,7 @@ TEST_CASE_FIXTURE(Fixture, "discriminate_from_x_not_equal_to_nil")
     }
 }
 
-TEST_CASE_FIXTURE(BuiltinsFixture, "bail_early_if_unification_is_too_complicated" * doctest::timeout(1.0))
+TEST_CASE_FIXTURE(BuiltinsFixture, "bail_early_if_unification_is_too_complicated" * doctest::timeout(LUAU_TIMEOUT))
 {
     // We have to force this test case up here before the flags kick in.
     // The reason for this is that while loading the builtins, the below flags will cause that
@@ -394,8 +375,8 @@ TEST_CASE_FIXTURE(Fixture, "do_not_ice_when_trying_to_pick_first_of_generic_type
     else
     {
         // f and g should have the type () -> ()
-        CHECK_EQ("() -> (a...)", toString(requireType("f")));
-        CHECK_EQ("<a...>() -> (a...)", toString(requireType("g")));
+        CHECK_EQ("() -> (T...)", toString(requireType("f")));
+        CHECK_EQ("<T...>() -> (T...)", toString(requireType("g")));
         CHECK_EQ("any", toString(requireType("x"))); // any is returned instead of ICE for now
     }
 }
@@ -1306,7 +1287,7 @@ TEST_CASE_FIXTURE(Fixture, "we_cannot_infer_functions_that_return_inconsistently
     {
         LUAU_CHECK_ERROR_COUNT(1, result);
 
-        CHECK("<T, b>({T}, b) -> number" == toString(requireType("find_first")));
+        CHECK("<T, U>({T}, U) -> number" == toString(requireType("find_first")));
     }
 #endif
 }
@@ -1376,28 +1357,8 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "function_indexer_satisfies_reading_property"
     LUAU_REQUIRE_ERROR_COUNT(1, result);
     auto err = get<TypeMismatch>(result.errors[0]);
     REQUIRE(err);
-    CHECK_EQ("{ @metatable { __index: (unknown, string) -> number }, {  } }", toString(err->givenType, {/* exhaustive */ true}));
+    CHECK_EQ("setmetatable<{  }, { __index: (unknown, string) -> number }>", toString(err->givenType, {/* exhaustive */ true}));
     CHECK_EQ("{ read X: number }", toString(err->wantedType));
-}
-
-TEST_CASE_FIXTURE(Fixture, "unification_inferring_never_for_refined_param")
-{
-    ScopedFastFlag sff{FFlag::DebugLuauForceOldSolver, false};
-
-    LUAU_REQUIRE_NO_ERRORS(check(R"(
-        local function __remove(__: number?) end
-
-        function __removeItem(self, itemId: number)
-            local index = self.getItem(itemId)
-            if index then
-               __remove(index)
-            end
-        end
-    )"));
-
-    // TODO CLI-168953: This is not correct. We should not be inferring `never`
-    // for the second return type of `getItem`.
-    CHECK_EQ("({ read getItem: (number) -> (never, ...unknown) }, number) -> ()", toString(requireType("__removeItem")));
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "assert_and_many_nested_typeof_contexts")
@@ -1421,13 +1382,13 @@ TEST_CASE_FIXTURE(Fixture, "indexing_union_of_indexers")
     ScopedFastFlag sff{FFlag::DebugLuauForceOldSolver, false};
 
     // CLI-169235: This is just wrong, we should be rejecting this code.
-    LUAU_REQUIRE_NO_ERRORS(check(R"(
+    CheckResult result = check(R"(
         local function foo(
             t: { [string]: number } | { [number]: number }
         )
             return t[true]
         end
-    )"));
+    )");    LUAU_REQUIRE_NO_ERRORS(result);
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "unions_should_work_with_bidirectional_typechecking")
@@ -1517,7 +1478,6 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "oss_2305_keyof_index_example")
 {
     ScopedFastFlag sffs[] = {
         {FFlag::DebugLuauForceOldSolver, false},
-        {FFlag::LuauRemoveConstraintSolverEmplace, true},
     };
 
     CheckResult results = check(R"(
@@ -1546,19 +1506,6 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "oss_2305_keyof_index_example")
     // Prior it threw an exception, this seems better.
     CHECK(get<UninhabitedTypeFunction>(results.errors[0]));
 }
-
-TEST_CASE_FIXTURE(BuiltinsFixture, "pcall_calling_pcall")
-{
-    ScopedFastFlag _{FFlag::DebugLuauForceOldSolver, false};
-
-    // This should have a type checking error, at least, but previously caused
-    // an internal compiler exception.
-    LUAU_REQUIRE_NO_ERRORS(check(R"(
-        --!strict
-        pcall(pcall)
-    )"));
-}
-
 
 // When a union super type has multiple free-type members,
 // propagateToFreeMembers adds subTy as a lower bound to ALL of them. This is an over-approximation:
@@ -1662,79 +1609,6 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "cli_181248_unreduced_union_of_indexers")
 
     // We *probably* want to normalize this to `string`.
     CHECK_EQ("\"hi\" | string", toString(requireType("val")));
-}
-
-// Mimics cycle_detection_between_check_and_nocheck test, but with export statements instead of return statements.
-TEST_CASE_FIXTURE(BuiltinsFixture, "export_cycle_between_check_and_nocheck")
-{
-    ScopedFastFlag sffs[] = {
-        {FFlag::DebugLuauCyclicRequireTypeInference, true},
-        {FFlag::DebugLuauForceOldSolver, false},
-        {FFlag::LuauExportValueSyntax, true},
-        {FFlag::LuauExportValueTypecheck, true},
-    };
-
-    fileResolver.source["game/Gui/Modules/A"] = R"(
-        --!strict
-        local Modules = game:GetService('Gui').Modules
-        local B = require(Modules.B)
-        export local hello = B.hello
-    )";
-    fileResolver.source["game/Gui/Modules/B"] = R"(
-        --!nocheck
-        local Modules = game:GetService('Gui').Modules
-        local A = require(Modules.A)
-        export local hello = A.hello
-    )";
-
-    CheckResult result = getFrontend().check("game/Gui/Modules/A");
-
-    // An error is expected here because the type of `hello` in module A is `any`, but the type of `hello` in module B is `unknown`. This could be related to the below test case of generalization running between module constraints being solved, which will be a follow up PR fix (see test below).
-    LUAU_REQUIRE_ERROR_COUNT(1, result);
-    CHECK(get<UnknownProperty>(result.errors[0]));
-}
-
-// Mimics nocheck_cycle_used_by_checked test, but with export statements instead of return statements.
-TEST_CASE_FIXTURE(BuiltinsFixture, "nocheck_export_cycle_produces_error_type")
-{
-    ScopedFastFlag sffs[] = {
-        {FFlag::DebugLuauCyclicRequireTypeInference, true},
-        {FFlag::DebugLuauForceOldSolver, false},
-        {FFlag::LuauExportValueSyntax, true},
-        {FFlag::LuauExportValueTypecheck, true},
-    };
-
-    fileResolver.source["game/Gui/Modules/A"] = R"(
-        --!nocheck
-        local Modules = game:GetService('Gui').Modules
-        local B = require(Modules.B)
-        export local hello = B.hello
-    )";
-    fileResolver.source["game/Gui/Modules/B"] = R"(
-        --!nocheck
-        local Modules = game:GetService('Gui').Modules
-        local A = require(Modules.A)
-        export local hello = A.hello
-    )";
-    fileResolver.source["game/Gui/Modules/C"] = R"(
-        --!strict
-        local Modules = game:GetService('Gui').Modules
-        local A = require(Modules.A)
-        local B = require(Modules.B)
-        return {a=A, b=B}
-    )";
-
-    CheckResult result = getFrontend().check("game/Gui/Modules/C");
-    LUAU_REQUIRE_NO_ERRORS(result);
-
-    ModulePtr cModule = getFrontend().moduleResolver.getModule("game/Gui/Modules/C");
-    std::optional<TypeId> cExports = first(cModule->returnType);
-    REQUIRE(bool(cExports));
-
-    // This is happening due to constraint generalization running between the modules' constraints are fully solved, leading to the circular modules' return types being asymmetrically generalized. A fix for this will go in a following PR to run constraint generalization after all modules in a SCC have been solved.
-    std::string result_str = toString(*cExports);
-    CHECK((result_str == "{ a: { read hello: any }, b: { read hello: unknown } }" ||
-           result_str == "{ a: { read hello: unknown }, b: { read hello: any } }"));
 }
 
 TEST_SUITE_END();

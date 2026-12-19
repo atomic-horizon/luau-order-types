@@ -25,7 +25,6 @@
 #include <vector>
 
 LUAU_FASTFLAG(DebugCodegenOptSize)
-LUAU_FASTFLAG(LuauCodegenSharedLog)
 LUAU_FASTINT(CodegenHeuristicsInstructionLimit)
 LUAU_FASTINT(CodegenHeuristicsBlockLimit)
 LUAU_FASTINT(CodegenHeuristicsBlockInstructionLimit)
@@ -43,6 +42,10 @@ inline void gatherFunctionsHelper(
     const bool root
 )
 {
+    // lazy-load stubs (luau_loadlazy) have no code yet; they run interpreted once built
+    if (proto->lazychunk)
+        return;
+
     if (results.size() <= size_t(proto->bytecodeid))
         results.resize(proto->bytecodeid + 1);
 
@@ -106,16 +109,11 @@ inline bool lowerImpl(
 
     std::string emptyLog;
     IrToStringContext ctx{
-        FFlag::LuauCodegenSharedLog ? (logger ? logger->text : emptyLog) : build.text,
-        function.blocks,
-        function.constants,
-        function.cfg,
-        function.vmExitInfo,
-        function.proto
+        logger ? logger->text : emptyLog, function.blocks, function.constants, function.cfg, function.vmExitInfo, function.counterSets, function.proto
     };
 
     // We use this to skip outlined fallback blocks from IR/asm text output
-    size_t textSize = (FFlag::LuauCodegenSharedLog ? ctx.result : build.text).length();
+    size_t textSize = ctx.result.length();
     uint32_t codeSize = build.getCodeSize();
     bool seenFallback = false;
 
@@ -141,7 +139,7 @@ inline bool lowerImpl(
         // If we want to skip fallback/exit code IR/asm, we'll record when those blocks start once we see them
         if ((block.kind == IrBlockKind::Fallback || block.kind == IrBlockKind::ExitSync) && !seenFallback)
         {
-            textSize = (FFlag::LuauCodegenSharedLog ? ctx.result : build.text).length();
+            textSize = ctx.result.length();
             codeSize = build.getCodeSize();
             seenFallback = true;
         }
@@ -149,12 +147,7 @@ inline bool lowerImpl(
         if (options.includeIr)
         {
             if (options.includeIrPrefix == IncludeIrPrefix::Yes)
-            {
-                if (FFlag::LuauCodegenSharedLog)
-                    logger->formatAppend("# ");
-                else
-                    build.logAppend("# ");
-            }
+                logger->formatAppend("# ");
 
             toStringDetailed(ctx, block, blockIndex, options.includeUseInfo, options.includeCfgInfo, options.includeRegFlowInfo);
         }
@@ -183,20 +176,10 @@ inline bool lowerImpl(
         {
             if (options.includeIr)
             {
-                if (FFlag::LuauCodegenSharedLog)
-                {
-                    if (options.includeIrPrefix == IncludeIrPrefix::Yes)
-                        logger->formatAppend("# ");
+                if (options.includeIrPrefix == IncludeIrPrefix::Yes)
+                    logger->formatAppend("# ");
 
-                    logger->formatAppend("  implicit CHECK_SAFE_ENV exit(%u)\n", block.startpc);
-                }
-                else
-                {
-                    if (options.includeIrPrefix == IncludeIrPrefix::Yes)
-                        build.logAppend("# ");
-
-                    build.logAppend("  implicit CHECK_SAFE_ENV exit(%u)\n", block.startpc);
-                }
+                logger->formatAppend("  implicit CHECK_SAFE_ENV exit(%u)\n", block.startpc);
             }
 
             CODEGEN_ASSERT(block.startpc != kBlockNoStartPc);
@@ -212,7 +195,7 @@ inline bool lowerImpl(
             // If IR instruction is the first one for the original bytecode, we can annotate it with source code text
             if (outputEnabled && options.annotator && bcLocation != ~0u)
             {
-                options.annotator(options.annotatorContext, (FFlag::LuauCodegenSharedLog ? ctx.result : build.text), bytecodeid, bcLocation);
+                options.annotator(options.annotatorContext, ctx.result, bytecodeid, bcLocation);
 
                 // If available, report inferred register tags
                 BytecodeTypes bcTypes = function.getBytecodeTypesAt(bcLocation);
@@ -221,10 +204,7 @@ inline bool lowerImpl(
                 {
                     toString(ctx.result, bcTypes, options.compilationOptions.userdataTypes);
 
-                    if (FFlag::LuauCodegenSharedLog)
-                        logger->formatAppend("\n");
-                    else
-                        build.logAppend("\n");
+                    logger->formatAppend("\n");
                 }
             }
 
@@ -259,12 +239,7 @@ inline bool lowerImpl(
             if (options.includeIr)
             {
                 if (options.includeIrPrefix == IncludeIrPrefix::Yes)
-                {
-                    if (FFlag::LuauCodegenSharedLog)
-                        logger->formatAppend("# ");
-                    else
-                        build.logAppend("# ");
-                }
+                    logger->formatAppend("# ");
 
                 toStringDetailed(ctx, block, blockIndex, inst, index, options.includeUseInfo);
             }
@@ -315,12 +290,7 @@ inline bool lowerImpl(
         }
 
         if (options.includeIr && options.includeIrPrefix == IncludeIrPrefix::Yes)
-        {
-            if (FFlag::LuauCodegenSharedLog)
-                logger->formatAppend("#\n");
-            else
-                build.logAppend("#\n");
-        }
+            logger->formatAppend("#\n");
 
         if (block.expectedNextBlock == ~0u)
             function.validRestoreOpBlocks.clear();
@@ -328,23 +298,18 @@ inline bool lowerImpl(
 
     if (!seenFallback)
     {
-        textSize = (FFlag::LuauCodegenSharedLog ? ctx.result : build.text).length();
+        textSize = ctx.result.length();
         codeSize = build.getCodeSize();
     }
 
     lowering.finishFunction();
 
-    if (outputEnabled && !options.includeOutlinedCode && textSize < (FFlag::LuauCodegenSharedLog ? ctx.result : build.text).size())
+    if (outputEnabled && !options.includeOutlinedCode && textSize < ctx.result.size())
     {
-        (FFlag::LuauCodegenSharedLog ? ctx.result : build.text).resize(textSize);
+        ctx.result.resize(textSize);
 
         if (options.includeAssembly)
-        {
-            if (FFlag::LuauCodegenSharedLog)
-                logger->formatAppend("; skipping %u bytes of outlined code\n", unsigned((build.getCodeSize() - codeSize) * sizeof(build.code[0])));
-            else
-                build.logAppend("; skipping %u bytes of outlined code\n", unsigned((build.getCodeSize() - codeSize) * sizeof(build.code[0])));
-        }
+            logger->formatAppend("; skipping %u bytes of outlined code\n", unsigned((build.getCodeSize() - codeSize) * sizeof(build.code[0])));
     }
 
     return true;

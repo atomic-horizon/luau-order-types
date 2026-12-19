@@ -12,6 +12,9 @@
 #include "Luau/TypePack.h"
 
 #include <algorithm>
+#include <optional>
+
+LUAU_FASTFLAG(LuauTraverseScopeToFunction)
 
 namespace Luau
 {
@@ -21,24 +24,45 @@ bool inConditional(const TypeContext& context)
     return context == TypeContext::Condition;
 }
 
+namespace
+{
+
+struct OccursCheck : IterativeTypeVisitor
+{
+    TypeId needle;
+    bool found = false;
+
+    explicit OccursCheck(TypeId needle)
+        : IterativeTypeVisitor("OccursCheck", /* skipBoundTypes */ true)
+        , needle(needle)
+    {
+        LUAU_ASSERT((is<BlockedType, PendingExpansionType>(needle)));
+    }
+
+    bool visit(TypeId ty) override
+    {
+        found |= ty == needle;
+        return false;
+    }
+
+    bool visit(TypeId, const UnionType&) override
+    {
+        return true;
+    }
+
+    bool visit(TypeId, const IntersectionType&) override
+    {
+        return true;
+    }
+};
+
+} // namespace
+
 bool occursCheck(TypeId needle, TypeId haystack)
 {
-    LUAU_ASSERT(get<BlockedType>(needle) || get<PendingExpansionType>(needle));
-    haystack = follow(haystack);
-
-    auto checkHaystack = [needle](TypeId haystack)
-    {
-        return occursCheck(needle, haystack);
-    };
-
-    if (needle == haystack)
-        return true;
-    else if (auto ut = get<UnionType>(haystack))
-        return std::any_of(begin(ut), end(ut), checkHaystack);
-    else if (auto it = get<IntersectionType>(haystack))
-        return std::any_of(begin(it), end(it), checkHaystack);
-
-    return false;
+    OccursCheck oc{needle};
+    oc.run(haystack);
+    return oc.found;
 }
 
 std::optional<TypeId> findMetatableEntry(
@@ -200,13 +224,7 @@ std::pair<size_t, std::optional<size_t>> getParameterExtents(const TxnLog* log, 
         return {minCount, minCount + optionalCount};
 }
 
-TypePack extendTypePack(
-    TypeArena& arena,
-    NotNull<BuiltinTypes> builtinTypes,
-    TypePackId pack,
-    size_t length,
-    std::vector<std::optional<TypeId>> overrides
-)
+TypePack extendTypePack(TypeArena& arena, NotNull<BuiltinTypes> builtinTypes, TypePackId pack, size_t length)
 {
     TypePack result;
 
@@ -272,27 +290,25 @@ TypePack extendTypePack(
             trackInteriorFreeTypePack(ftp->scope, *newPack.tail);
 
             result.tail = newPack.tail;
-            size_t overridesIndex = 0;
             while (result.head.size() < length)
             {
                 TypeId t;
-                if (overridesIndex < overrides.size() && overrides[overridesIndex])
-                {
-                    t = *overrides[overridesIndex];
-                }
-                else
-                {
-                    FreeType ft{ftp->scope, builtinTypes->neverType, builtinTypes->unknownType, ftp->polarity};
-                    t = arena.addType(ft);
-                    trackInteriorFreeType(ftp->scope, t);
-                }
+                FreeType ft{ftp->scope, builtinTypes->neverType, builtinTypes->unknownType, ftp->polarity};
+                t = arena.addType(ft);
+                trackInteriorFreeType(ftp->scope, t);
 
                 newPack.head.push_back(t);
                 result.head.push_back(newPack.head.back());
-                overridesIndex++;
             }
 
-            asMutable(pack)->ty.emplace<TypePack>(std::move(newPack));
+            if (FFlag::LuauTraverseScopeToFunction)
+            {
+                emplaceTypePack<BoundTypePack>(asMutable(pack), arena.addTypePack(std::move(newPack)));
+            }
+            else
+            {
+                asMutable(pack)->ty.emplace<TypePack>(std::move(newPack));
+            }
 
             return result;
         }
@@ -959,42 +975,6 @@ TypeId addUnion(NotNull<TypeArena> arena, NotNull<BuiltinTypes> builtinTypes, st
     return ub.build();
 }
 
-ContainsAnyGeneric_DEPRECATED::ContainsAnyGeneric_DEPRECATED()
-    : TypeOnceVisitor("ContainsAnyGeneric", /* skipBoundTypes */ true)
-{
-}
-
-bool ContainsAnyGeneric_DEPRECATED::visit(TypeId ty, const ExternType&)
-{
-    return false;
-}
-
-bool ContainsAnyGeneric_DEPRECATED::visit(TypeId ty)
-{
-    found = found || is<GenericType>(ty);
-    return !found;
-}
-
-bool ContainsAnyGeneric_DEPRECATED::visit(TypePackId ty)
-{
-    found = found || is<GenericTypePack>(follow(ty));
-    return !found;
-}
-
-bool ContainsAnyGeneric_DEPRECATED::hasAnyGeneric(TypeId ty)
-{
-    ContainsAnyGeneric_DEPRECATED cg;
-    cg.traverse(ty);
-    return cg.found;
-}
-
-bool ContainsAnyGeneric_DEPRECATED::hasAnyGeneric(TypePackId tp)
-{
-    ContainsAnyGeneric_DEPRECATED cg;
-    cg.traverse(tp);
-    return cg.found;
-}
-
 struct ContainsGenerics : public IterativeTypeVisitor
 {
     NotNull<DenseHashSet<const void*>> generics;
@@ -1073,7 +1053,7 @@ std::optional<TypePackId> getApproximateReturnTypeForFunctionCall(TypeId ty, Den
 
 std::optional<TypePackId> getApproximateReturnTypeForFunctionCall(TypeId ty)
 {
-    DenseHashSet<TypeId> seen{nullptr};
+    DenseHashSet<TypeId> seen;
     return getApproximateReturnTypeForFunctionCall(ty, seen);
 }
 
@@ -1102,6 +1082,16 @@ OccursCheckResult occursCheck(TypePackId needle, TypePackId haystack)
     }
 
     return OccursCheckResult::Pass;
+}
+
+std::optional<Name> propInInheritanceChain(const ExternType* cls, const std::string& prop)
+{
+    for (; cls; cls = get<ExternType>(follow(cls->parent)))
+    {
+        if (cls->props.count(prop) != 0)
+            return cls->name;
+    }
+    return std::nullopt;
 }
 
 

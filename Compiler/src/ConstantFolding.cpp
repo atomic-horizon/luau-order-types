@@ -9,7 +9,9 @@
 #include <vector>
 #include <math.h>
 
-LUAU_FASTFLAG(LuauIntegerType2)
+LUAU_FASTFLAG(LuauExperimentalIfLocalSyntax)
+LUAU_FASTFLAGVARIABLE(LuauCompileConstantRecordFix)
+LUAU_FASTFLAGVARIABLE(LuauCompileTableFoldConditionLocals)
 
 namespace Luau
 {
@@ -47,15 +49,24 @@ static bool constantsEqual(const Constant& la, const Constant& ra)
     case Constant::Type_Table:
         return ra.type == Constant::Type_Table && la.valueTable == ra.valueTable;
 
-    case Constant::Type_Integer:
-        if (FFlag::LuauIntegerType2)
-            return ra.type == Constant::Type_Integer && la.valueInteger64 == ra.valueInteger64;
-        [[fallthrough]];
-
     default:
         LUAU_ASSERT(!"Unexpected constant type in comparison");
         return false;
     }
+}
+
+// vector component 'w' is not visible to VM runtime configured with LUA_VECTOR_SIZE == 3, so vectors that only differ in 'w' can't be compared
+static bool vectorsDifferOnlyInW(const Constant& la, const Constant& ra)
+{
+    if (la.type == Constant::Type_Vectorf && ra.type == Constant::Type_Vectorf)
+        return la.valueVectorf[0] == ra.valueVectorf[0] && la.valueVectorf[1] == ra.valueVectorf[1] && la.valueVectorf[2] == ra.valueVectorf[2] &&
+               la.valueVectorf[3] != ra.valueVectorf[3];
+
+    if (la.type == Constant::Type_Vectord && ra.type == Constant::Type_Vectord)
+        return la.valueVectord[0] == ra.valueVectord[0] && la.valueVectord[1] == ra.valueVectord[1] && la.valueVectord[2] == ra.valueVectord[2] &&
+               la.valueVectord[3] != ra.valueVectord[3];
+
+    return false;
 }
 
 static void foldUnary(Constant& result, AstExprUnary::Op op, const Constant& arg)
@@ -473,7 +484,7 @@ static void foldBinary(Constant& result, AstExprBinary::Op op, const Constant& l
         break;
 
     case AstExprBinary::CompareNe:
-        if (la.type != Constant::Type_Unknown && ra.type != Constant::Type_Unknown)
+        if (la.type != Constant::Type_Unknown && ra.type != Constant::Type_Unknown && !vectorsDifferOnlyInW(la, ra))
         {
             result.type = Constant::Type_Boolean;
             result.valueBoolean = !constantsEqual(la, ra);
@@ -481,7 +492,7 @@ static void foldBinary(Constant& result, AstExprBinary::Op op, const Constant& l
         break;
 
     case AstExprBinary::CompareEq:
-        if (la.type != Constant::Type_Unknown && ra.type != Constant::Type_Unknown)
+        if (la.type != Constant::Type_Unknown && ra.type != Constant::Type_Unknown && !vectorsDifferOnlyInW(la, ra))
         {
             result.type = Constant::Type_Boolean;
             result.valueBoolean = constantsEqual(la, ra);
@@ -590,7 +601,7 @@ struct TableMutationTracker : AstVisitor
 {
     const DenseHashMap<AstLocal*, Variable>& variables;
 
-    DenseHashSet<AstLocal*> escaped{nullptr};
+    DenseHashSet<AstLocal*> escaped;
 
     TableMutationTracker(const DenseHashMap<AstLocal*, Variable>& variables)
         : variables(variables)
@@ -642,7 +653,7 @@ struct TableMutationTracker : AstVisitor
         }
     }
 
-    void markEscapedTableIndex(AstExpr* expr, bool isLvalue)
+    void markEscapedTableIndex(AstExpr* expr)
     {
         if (AstExprIndexName* idx = expr->as<AstExprIndexName>())
         {
@@ -651,10 +662,29 @@ struct TableMutationTracker : AstVisitor
         else if (AstExprIndexExpr* idx = expr->as<AstExprIndexExpr>())
         {
             markEscaped(idx->expr);
-
-            if (isLvalue)
-                markEscaped(idx->index);
         }
+    }
+
+    void markEscapedBinaryOp(AstExpr* lhs, AstExpr* rhs, AstExprBinary::Op op)
+    {
+        // Comparisons do not support operands with different metamethods, and/or don't have a metamethod
+        switch (op)
+        {
+        case AstExprBinary::CompareLt:
+        case AstExprBinary::CompareLe:
+        case AstExprBinary::CompareGt:
+        case AstExprBinary::CompareGe:
+        case AstExprBinary::CompareEq:
+        case AstExprBinary::CompareNe:
+        case AstExprBinary::And:
+        case AstExprBinary::Or:
+            return;
+        default:
+            break;
+        }
+
+        markEscaped(lhs);
+        markEscaped(rhs);
     }
 
     bool visit(AstExprCall* node) override
@@ -665,7 +695,7 @@ struct TableMutationTracker : AstVisitor
 
         // Table indexed in a self call escapes through 'self'
         if (node->self)
-            markEscapedTableIndex(node->func, false);
+            markEscapedTableIndex(node->func);
 
         return true;
     }
@@ -684,11 +714,49 @@ struct TableMutationTracker : AstVisitor
         return true;
     }
 
+    bool visit(AstExprBinary* node) override
+    {
+        markEscapedBinaryOp(node->left, node->right, node->op);
+
+        return true;
+    }
+
+    bool visit(AstExprIndexExpr* node) override
+    {
+        markEscaped(node->index);
+
+        return true;
+    }
+
     bool visit(AstStatLocal* node) override
     {
         // Aliasing a table reference marks the source as escaped
         for (size_t i = 0; i < node->values.size && i < node->vars.size; ++i)
             markEscaped(node->values.data[i]);
+
+        return true;
+    }
+
+    bool visit(AstStatIf* node) override
+    {
+        if (FFlag::LuauCompileTableFoldConditionLocals && node->conditionLocal)
+            markEscaped(node->condition);
+
+        return true;
+    }
+
+    bool visit(AstStatWhile* node) override
+    {
+        if (FFlag::LuauCompileTableFoldConditionLocals && node->conditionLocal)
+            markEscaped(node->condition);
+
+        return true;
+    }
+
+    bool visit(AstExprIfElse* node) override
+    {
+        if (FFlag::LuauCompileTableFoldConditionLocals && node->conditionLocal)
+            markEscaped(node->condition);
 
         return true;
     }
@@ -701,7 +769,7 @@ struct TableMutationTracker : AstVisitor
 
         // LHS index expressions mutate the table being indexed
         for (AstExpr* lhs : node->vars)
-            markEscapedTableIndex(lhs, true);
+            markEscapedTableIndex(lhs);
 
         return true;
     }
@@ -709,14 +777,17 @@ struct TableMutationTracker : AstVisitor
     bool visit(AstStatCompoundAssign* node) override
     {
         // LHS index expressions mutate the table
-        markEscapedTableIndex(node->var, true);
+        markEscapedTableIndex(node->var);
+
+        markEscapedBinaryOp(node->var, node->value, node->op);
+
         return true;
     }
 
     bool visit(AstStatFunction* node) override
     {
         // Adding a method on a table mutates it
-        markEscapedTableIndex(node->name, true);
+        markEscapedTableIndex(node->name);
         return true;
     }
 
@@ -757,7 +828,7 @@ struct ConstantVisitor : AstVisitor
     std::vector<Constant> builtinArgs;
 
     const DenseHashMap<AstLocal*, TableConstantKind>& constantTableLocals;
-    DenseHashMap<AstLocal*, Constant> tableLocals{nullptr};
+    DenseHashMap<AstLocal*, Constant> tableLocals;
 
     ExprConstantChangeLog* exprChangeLog = nullptr;
     LocalConstantChangeLog* localChangeLog = nullptr;
@@ -813,11 +884,6 @@ struct ConstantVisitor : AstVisitor
         {
             result.type = Constant::Type_Number;
             result.valueNumber = expr->value;
-        }
-        else if (AstExprConstantInteger* expr = node->as<AstExprConstantInteger>())
-        {
-            result.type = Constant::Type_Integer;
-            result.valueInteger64 = expr->value;
         }
         else if (AstExprConstantString* expr = node->as<AstExprConstantString>())
         {
@@ -992,7 +1058,7 @@ struct ConstantVisitor : AstVisitor
         else if (AstExprTable* expr = node->as<AstExprTable>())
         {
             // If expr is a constant table, update result to be a table constant, and insert it into constantTables
-            DenseHashMap<AstName, Constant> props{AstName()};
+            DenseHashMap<AstName, Constant> props;
             for (size_t i = 0; i < expr->items.size; ++i)
             {
                 const AstExprTable::Item& item = expr->items.data[i];
@@ -1079,11 +1145,11 @@ struct ConstantVisitor : AstVisitor
     template<typename T>
     void recordConstant(DenseHashMap<T, Constant>& map, T key, const Constant& value)
     {
-        if (value.type == Constant::Type_Table)
+        if (!FFlag::LuauCompileConstantRecordFix && value.type == Constant::Type_Table)
         {
-            // Table constants are recorded in a separate map
+            // Table constants are recorded in a separate map, but change can still affect the old value
         }
-        else if (value.type != Constant::Type_Unknown)
+        else if (value.type != Constant::Type_Unknown && (!FFlag::LuauCompileConstantRecordFix || value.type != Constant::Type_Table))
         {
             logChange(map, key);
             map[key] = value;
@@ -1147,27 +1213,53 @@ struct ConstantVisitor : AstVisitor
         return false;
     }
 
+    void recordLocal(AstLocal* local, AstExpr* value)
+    {
+        Constant arg = analyze(value);
+
+        if (arg.type == Constant::Type_Table)
+        {
+            // If this table could be mutated later, record Constant_Unknown instead of Constant_Table
+            const TableConstantKind* kind = constantTableLocals.find(local);
+            if (kind && *kind == ConstantTable)
+                recordValue(local, arg);
+            else
+                recordValue(local, {});
+        }
+        else
+        {
+            recordValue(local, arg);
+        }
+    }
+
     bool visit(AstStatLocal* node) override
     {
         // all values that align wrt indexing are simple - we just match them 1-1
         for (size_t i = 0; i < node->vars.size && i < node->values.size; ++i)
         {
-            AstExpr* rhs = node->values.data[i];
-            Constant arg = analyze(rhs);
-
-            if (arg.type == Constant::Type_Table)
+            if (FFlag::LuauExperimentalIfLocalSyntax)
             {
-                AstLocal* local = node->vars.data[i];
-
-                // If this table could be mutated later, record Constant_Unknown instead of Constant_Table
-                const TableConstantKind* kind = constantTableLocals.find(local);
-                if (kind && *kind == ConstantTable)
-                    recordValue(local, arg);
-                else
-                    recordValue(local, {});
+                recordLocal(node->vars.data[i], node->values.data[i]);
             }
             else
-                recordValue(node->vars.data[i], arg);
+            {
+                AstExpr* rhs = node->values.data[i];
+                Constant arg = analyze(rhs);
+
+                if (arg.type == Constant::Type_Table)
+                {
+                    AstLocal* local = node->vars.data[i];
+
+                    // If this table could be mutated later, record Constant_Unknown instead of Constant_Table
+                    const TableConstantKind* kind = constantTableLocals.find(local);
+                    if (kind && *kind == ConstantTable)
+                        recordValue(local, arg);
+                    else
+                        recordValue(local, {});
+                }
+                else
+                    recordValue(node->vars.data[i], arg);
+            }
         }
 
         if (node->vars.size > node->values.size)
@@ -1196,6 +1288,32 @@ struct ConstantVisitor : AstVisitor
 
         return false;
     }
+
+    bool visit(AstStatIf* node) override
+    {
+        if (AstLocal* local = node->conditionLocal)
+        {
+            recordLocal(local, node->condition);
+
+            node->thenbody->visit(this);
+
+            if (node->elsebody)
+                node->elsebody->visit(this);
+
+            return false;
+        }
+
+        return true;
+    }
+
+    bool visit(AstExprIfElse* node) override
+    {
+        if (node->conditionLocal)
+            recordLocal(node->conditionLocal, node->condition);
+
+        analyze(node);
+        return false;
+    }
 };
 
 void buildTableConstantMap(DenseHashMap<AstLocal*, TableConstantKind>& result, const DenseHashMap<AstLocal*, Variable>& variables, AstNode* root)
@@ -1216,9 +1334,12 @@ void buildTableConstantMap(DenseHashMap<AstLocal*, TableConstantKind>& result, c
     }
 }
 
-void undoChanges(DenseHashMap<AstExpr*, Constant>& constants, const ExprConstantChangeLog& changes)
+void undoChanges(DenseHashMap<AstExpr*, Constant>& constants, ExprConstantChangeLog& changes, size_t offset)
 {
-    for (auto it = changes.rbegin(); it != changes.rend(); ++it)
+    if (FFlag::LuauCompileConstantRecordFix)
+        LUAU_ASSERT(offset <= changes.size());
+
+    for (auto it = changes.rbegin(); it != (FFlag::LuauCompileConstantRecordFix ? changes.rend() - offset : changes.rend()); ++it)
     {
         if (it->wasAbsent)
         {
@@ -1230,11 +1351,17 @@ void undoChanges(DenseHashMap<AstExpr*, Constant>& constants, const ExprConstant
             constants[it->key] = it->oldValue;
         }
     }
+
+    if (FFlag::LuauCompileConstantRecordFix)
+        changes.resize(offset);
 }
 
-void undoChanges(DenseHashMap<AstLocal*, Constant>& locals, const LocalConstantChangeLog& changes)
+void undoChanges(DenseHashMap<AstLocal*, Constant>& locals, LocalConstantChangeLog& changes, size_t offset)
 {
-    for (auto it = changes.rbegin(); it != changes.rend(); ++it)
+    if (FFlag::LuauCompileConstantRecordFix)
+        LUAU_ASSERT(offset <= changes.size());
+
+    for (auto it = changes.rbegin(); it != (FFlag::LuauCompileConstantRecordFix ? changes.rend() - offset : changes.rend()); ++it)
     {
         if (it->wasAbsent)
         {
@@ -1246,6 +1373,9 @@ void undoChanges(DenseHashMap<AstLocal*, Constant>& locals, const LocalConstantC
             locals[it->key] = it->oldValue;
         }
     }
+
+    if (FFlag::LuauCompileConstantRecordFix)
+        changes.resize(offset);
 }
 
 void foldConstants(
