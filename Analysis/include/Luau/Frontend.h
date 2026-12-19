@@ -3,13 +3,12 @@
 
 #include "Luau/Config.h"
 #include "Luau/ConfigResolver.h"
-#include "Luau/DenseHash2.h"
+#include "Luau/DenseHash.h"
 #include "Luau/GlobalTypes.h"
 #include "Luau/Module.h"
 #include "Luau/ModuleResolver.h"
 #include "Luau/RequireTracer.h"
 #include "Luau/Scope.h"
-#include "Luau/Set.h"
 #include "Luau/TypeCheckLimits.h"
 
 #include <mutex>
@@ -80,9 +79,10 @@ struct SourceNode
     ModuleName name;
     std::string humanReadableName;
     std::weak_ptr<ModuleSCC> scc;
-    DenseHashSet<ModuleName> requireSet{{}};
+    DenseHashSet<ModuleName> requireSet;
+
     std::vector<std::pair<ModuleName, Location>> requireLocations;
-    Set<ModuleName> dependents{{}};
+    DenseHashSet<ModuleName> dependents;
 
 #ifdef ORDER_STRING_REQUIRE
     // Targets required from this module via Order-style shared() calls. Used to
@@ -194,8 +194,8 @@ struct Frontend
 
         size_t dynamicConstraintsCreated = 0;
     };
+
     Frontend(SolverMode mode, FileResolver* fileResolver, ConfigResolver* configResolver, FrontendOptions options = {});
-    Frontend(FileResolver* fileResolver, ConfigResolver* configResolver, const FrontendOptions& options = {});
 
     void setLuauSolverMode(SolverMode mode);
     SolverMode getLuauSolverMode() const;
@@ -328,14 +328,16 @@ public:
 
     ConfigResolver* configResolver;
     FrontendOptions options;
-    InternalErrorReporter iceHandler;
+
+    std::function<void(const char*)> onInternalError;
+
     std::function<void(const ModuleName& name, const ScopePtr& scope, bool forAutocomplete)> prepareModuleScope;
     std::function<void(const ModuleName& name, std::string log)> writeJsonLog = {};
 
     std::unordered_map<ModuleName, std::shared_ptr<SourceNode>> sourceNodes;
     std::unordered_map<ModuleName, std::shared_ptr<SourceModule>> sourceModules;
     std::unordered_map<ModuleName, RequireTraceResult> requireTrace;
-    DenseHashMap2<ModuleName, ModuleSCCPtr> sccs;
+    DenseHashMap<ModuleName, ModuleSCCPtr> sccs;
 
     Stats stats = {};
 

@@ -3,7 +3,6 @@
 
 #include "Luau/Anyification.h"
 #include "Luau/ApplyTypeFunction.h"
-#include "Luau/AstUtils.h"
 #include "Luau/BuiltinTypeFunctions.h"
 #include "Luau/Clone.h"
 #include "Luau/Common.h"
@@ -18,9 +17,7 @@
 #include "Luau/ModuleResolver.h"
 #include "Luau/OverloadResolver.h"
 #include "Luau/RecursionCounter.h"
-#include "Luau/ScopedSeenSet.h"
 #include "Luau/Simplify.h"
-#include "Luau/SubtypingUnifier.h"
 #include "Luau/TableLiteralInference.h"
 #include "Luau/TimeTrace.h"
 #include "Luau/ToString.h"
@@ -34,6 +31,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include <utility>
 
 LUAU_FASTINTVARIABLE(LuauSolverConstraintLimit, 1000)
@@ -42,22 +40,15 @@ LUAU_FASTINTVARIABLE(LuauSolverRecursionLimit, 500)
 LUAU_FASTFLAGVARIABLE(DebugLuauAssertOnForcedConstraint)
 LUAU_FASTFLAGVARIABLE(DebugLuauLogSolver)
 LUAU_FASTFLAGVARIABLE(DebugLuauLogBindings)
-LUAU_FASTFLAGVARIABLE(LuauFixPropReadsOnMetatableTypes)
-LUAU_FASTFLAGVARIABLE(LuauCloneTypeFunctionFromForeignArena)
-LUAU_FASTFLAGVARIABLE(LuauAlsoInstantiateInferredArguments)
-LUAU_FLAGVERSION(LuauAlsoInstantiateInferredArguments, 2)
 LUAU_FASTFLAG(DebugLuauUserDefinedClasses)
-LUAU_FASTFLAGVARIABLE(LuauRemoveConstraintSolverEmplace)
-LUAU_FASTFLAGVARIABLE(LuauInstantiateFunctionTypeBeforePush)
-LUAU_FASTFLAGVARIABLE(LuauAvoidCascadingRecursiveConstraintViolationError)
-LUAU_FASTFLAGVARIABLE(LuauFixInfiniteTypeRedundantBind)
-LUAU_FASTFLAG(LuauBidirectionalInferenceVariadics)
-LUAU_FASTFLAG(LuauRemovePrimitiveTypeConstraintAndSubtypingUnifier)
-LUAU_FASTFLAG(DebugLuauCyclicRequireTypeInference)
-LUAU_FASTFLAGVARIABLE(LuauRemoveExtraSubtypingInstances)
-LUAU_FASTFLAGVARIABLE(LuauIndexingIntoErrorGivesError)
-LUAU_FASTFLAG(DebugLuauCyclicRequireTypeInference)
-LUAU_FASTFLAGVARIABLE(LuauRelaxConstraintOrderingForFunctionCheck)
+LUAU_FASTFLAG(LuauCyclicRequireTypeInference)
+LUAU_FASTFLAGVARIABLE(LuauTraverseScopeToFunction)
+LUAU_FLAGVERSION(LuauTraverseScopeToFunction, 2)
+LUAU_FASTFLAGVARIABLE(LuauIterableMetatableSelfReference)
+LUAU_FASTFLAGVARIABLE(LuauSaturateMissingPackWithSharedEmptyPack)
+LUAU_FASTFLAGVARIABLE(LuauEqualityConstraintBinds)
+LUAU_FASTFLAGVARIABLE(LuauAssignIndexHandlesUnions)
+LUAU_FASTFLAGVARIABLE(LuauInfiniteTypeFinderSaturatesArguments)
 
 namespace Luau
 {
@@ -96,6 +87,7 @@ static void dump(ConstraintSolver* cs, ToStringOptions& opts);
     if (auto blocked = get<BlockedType>(ty))
     {
         const Constraint* owner = blocked->getOwner();
+
         LUAU_ASSERT(owner);
         return owner == constraint;
     }
@@ -231,7 +223,10 @@ std::pair<std::vector<TypeId>, std::vector<TypePackId>> saturateArguments(
     // value of the empty packs.
     if (extraTypes.empty() && saturatedPackArguments.size() + 1 == fn.typePackParams.size())
     {
-        saturatedPackArguments.push_back(arena->addTypePack({}));
+        if (FFlag::LuauSaturateMissingPackWithSharedEmptyPack)
+            saturatedPackArguments.push_back(builtinTypes->emptyTypePack);
+        else
+            saturatedPackArguments.push_back(arena->addTypePack({}));
     }
 
     // We need to have _something_ when we substitute the generic saturatedTypeArguments,
@@ -309,31 +304,25 @@ struct InstantiationQueuer : IterativeTypeVisitor
 
     bool visit(TypeId ty, const PendingExpansionType& petv) override
     {
-        if (FFlag::DebugLuauCyclicRequireTypeInference)
-            solver->pushConstraint(scope, location, TypeAliasExpansionConstraint{ty}, moduleName);
-        else
-            solver->DEPRECATED_pushConstraint(scope, location, TypeAliasExpansionConstraint{ty});
+        if (!solver->typeAliasesToExpand.contains(ty))
+        {
+            if (FFlag::LuauCyclicRequireTypeInference)
+                solver->typeAliasesToExpand[ty] = solver->pushConstraint(scope, location, TypeAliasExpansionConstraint{ty}, moduleName);
+            else
+                solver->typeAliasesToExpand[ty] = solver->DEPRECATED_pushConstraint(scope, location, TypeAliasExpansionConstraint{ty});
+        }
+
         return false;
     }
 
     bool visit(TypeId ty, const TypeFunctionInstanceType&) override
     {
-        if (FFlag::LuauAlsoInstantiateInferredArguments)
+        if (!solver->typeFunctionsToFinalize.contains(ty))
         {
-            if (!solver->typeFunctionsToFinalize.contains(ty))
-            {
-                if (FFlag::DebugLuauCyclicRequireTypeInference)
-                    solver->typeFunctionsToFinalize[ty] = solver->pushConstraint(scope, location, ReduceConstraint{ty}, moduleName);
-                else
-                    solver->typeFunctionsToFinalize[ty] = solver->DEPRECATED_pushConstraint(scope, location, ReduceConstraint{ty});
-            }
-        }
-        else
-        {
-            if (FFlag::DebugLuauCyclicRequireTypeInference)
-                solver->pushConstraint(scope, location, ReduceConstraint{ty}, moduleName);
+            if (FFlag::LuauCyclicRequireTypeInference)
+                solver->typeFunctionsToFinalize[ty] = solver->pushConstraint(scope, location, ReduceConstraint{ty}, moduleName);
             else
-                solver->DEPRECATED_pushConstraint(scope, location, ReduceConstraint{ty});
+                solver->typeFunctionsToFinalize[ty] = solver->DEPRECATED_pushConstraint(scope, location, ReduceConstraint{ty});
         }
         return true;
     }
@@ -380,11 +369,67 @@ struct InfiniteTypeFinder : IterativeTypeVisitor
         if (follow(tf->type) != follow(signature.fn.type))
             return true;
 
-        // We want to check that the arguments to this pending expansion
-        // type are exactly the generic arguments provided.
-        for (size_t i = 0; i < std::min(petv.typeArguments.size(), tf->typeParams.size()); ++i)
+        if (FFlag::LuauInfiniteTypeFinderSaturatesArguments)
         {
-            if (FFlag::LuauAvoidCascadingRecursiveConstraintViolationError)
+            auto [typeArguments, packArguments] = saturateArguments(solver->arena, solver->builtinTypes, *tf, petv.typeArguments, petv.packArguments);
+
+            for (size_t i = 0; i < std::min(typeArguments.size(), tf->typeParams.size()); ++i)
+            {
+                TypeId arg = follow(typeArguments[i]);
+                TypeId param = follow(tf->typeParams[i].ty);
+                
+                // If either the argument or the parameter are the error type, let it slide.
+                if (is<ErrorType>(arg) || is<ErrorType>(param))
+                    continue;
+
+                // If the argument is *pointer identical* to the parameter, we're not infinite.
+                if (arg == param)
+                    continue;
+
+                auto defaultParam = tf->typeParams[i].defaultValue;
+
+                // Also alow for the argument to be pointer identical to the default parameter, so one can
+                // write:
+                //
+                //  type HeterogenousList<A, B = A> = { x: HeterogenousList<A>?, b: B }
+                //
+                // ... here `HeterogenousList<A>` is equivalent to
+                // `HeterogenousList<A, B>`, so we let it slide.
+                if (defaultParam && follow(*defaultParam) == arg)
+                    continue;
+
+                foundInfiniteType = true;
+                return false;
+            }
+
+            for (size_t i = 0; i < std::min(packArguments.size(), tf->typePackParams.size()); ++i)
+            {
+                auto packArgument = follow(packArguments[i]);
+                auto packParam = follow(tf->typePackParams[i].tp);
+
+                if (packArgument == packParam)
+                    continue;
+
+                if (packArgument == solver->builtinTypes->emptyTypePack)
+                    continue;
+
+                auto [head, tail] = flatten(packArgument);
+
+                // If we have been given, functionally, the empty pack, also
+                // accept that.
+                if (head.empty() && !tail)
+                    continue;
+
+                foundInfiniteType = true;
+                return false;
+            }
+        }
+        else
+        {
+
+            // We want to check that the arguments to this pending expansion
+            // type are exactly the generic arguments provided.
+            for (size_t i = 0; i < std::min(petv.typeArguments.size(), tf->typeParams.size()); ++i)
             {
                 auto pendingTypeArg = follow(petv.typeArguments[i]);
                 auto tfTypeParam = follow(tf->typeParams[i].ty);
@@ -397,23 +442,15 @@ struct InfiniteTypeFinder : IterativeTypeVisitor
                     return false;
                 }
             }
-            else
+
+            // Ditto with packs.
+            for (size_t i = 0; i < std::min(petv.packArguments.size(), tf->typePackParams.size()); ++i)
             {
-                if (petv.typeArguments[i] != tf->typeParams[i].ty)
+                if (petv.packArguments[i] != tf->typePackParams[i].tp)
                 {
                     foundInfiniteType = true;
                     return false;
                 }
-            }
-        }
-
-        // Ditto with packs.
-        for (size_t i = 0; i < std::min(petv.packArguments.size(), tf->typePackParams.size()); ++i)
-        {
-            if (petv.packArguments[i] != tf->typePackParams[i].tp)
-            {
-                foundInfiniteType = true;
-                return false;
             }
         }
 
@@ -440,8 +477,8 @@ ConstraintSolver::ConstraintSolver(
     , normalizer(normalizer)
     , typeFunctionRuntime(typeFunctionRuntime)
     , constraintSet(std::move(constraintSet_))
-    , constraints(borrowConstraints(FFlag::DebugLuauCyclicRequireTypeInference ? cgraph->constraints : constraintSet.constraints))
-    , scopeToFunction(FFlag::DebugLuauCyclicRequireTypeInference ? NotNull{&cgraph->scopeToFunction} : NotNull{&constraintSet.scopeToFunction})
+    , constraints(borrowConstraints(FFlag::LuauCyclicRequireTypeInference ? cgraph->constraints : constraintSet.constraints))
+    , scopeToFunction(FFlag::LuauCyclicRequireTypeInference ? NotNull{&cgraph->scopeToFunction} : NotNull{&constraintSet.scopeToFunction})
     , rootScope(constraintSet.rootScope)
     , module(std::move(module))
     , representativeModuleName(std::make_shared<ModuleName>(this->module->name))
@@ -525,7 +562,7 @@ void ConstraintSolver::run()
 
     if (FFlag::DebugLuauLogSolver)
     {
-        if (FFlag::DebugLuauCyclicRequireTypeInference)
+        if (FFlag::LuauCyclicRequireTypeInference)
             printf("Starting solver for module %s\n", representativeModuleName->c_str());
         else
             printf("Starting solver for module %s (%s)\n", module->humanReadableName.c_str(), module->name.c_str());
@@ -541,13 +578,18 @@ void ConstraintSolver::run()
 
     // Free types that have no constraints at all can be generalized right away.
     // TODO CLI-206649: We can fold constraint set into constraint graph.
-    TypeIds& freeTypesToProcess = FFlag::DebugLuauCyclicRequireTypeInference ? cgraph->freeTypes : constraintSet.freeTypes;
+    TypeIds& freeTypesToProcess = FFlag::LuauCyclicRequireTypeInference ? cgraph->freeTypes : constraintSet.freeTypes;
     for (TypeId ty : freeTypesToProcess)
     {
         if (!cgraph->hasUnsolvedDependencies(ty))
             generalizeOneType(ty);
     }
     freeTypesToProcess.clear();
+
+    if (FFlag::LuauCyclicRequireTypeInference && constraintSet.deferredConstraints.size() == 1)
+    {
+        unsolvedConstraints.emplace_back(constraintSet.deferredConstraints[0].get());
+    }
 
     auto runSolverPass = [&](bool force)
     {
@@ -657,10 +699,19 @@ void ConstraintSolver::run()
 
     if (!unsolvedConstraints.empty())
     {
-        if (FFlag::DebugLuauCyclicRequireTypeInference)
+        if (FFlag::LuauCyclicRequireTypeInference)
             reportError(ConstraintSolvingIncompleteError{}, Location{}, *representativeModuleName);
         else
             DEPRECATED_reportError(ConstraintSolvingIncompleteError{}, Location{});
+    }
+
+    if (FFlag::LuauCyclicRequireTypeInference)
+    {
+        for (auto& constraint : constraintSet.deferredConstraints)
+        {
+            if (get<BlockedType>(follow(get<GeneralizationConstraint>(*constraint)->generalizedType)))
+                tryDispatch(NotNull{constraint.get()}, true);
+        }
     }
 
     // After we have run all the constraints, type functions should be generalized
@@ -702,74 +753,6 @@ bool ConstraintSolver::isDone() const
     return unsolvedConstraints.empty();
 }
 
-struct TypeSearcher : TypeVisitor
-{
-    TypeId needle;
-    Polarity current = Polarity::Positive;
-
-    size_t count = 0;
-    Polarity result = Polarity::None;
-
-    explicit TypeSearcher(TypeId needle)
-        : TypeSearcher(needle, Polarity::Positive)
-    {
-    }
-
-    explicit TypeSearcher(TypeId needle, Polarity initialPolarity)
-        : TypeVisitor("TypeSearcher", /* skipBoundTypes */ true)
-        , needle(needle)
-        , current(initialPolarity)
-    {
-    }
-
-    bool visit(TypeId ty) override
-    {
-        if (ty == needle)
-        {
-            ++count;
-            result = Polarity(size_t(result) | size_t(current));
-        }
-
-        return true;
-    }
-
-    void flip()
-    {
-        switch (current)
-        {
-        case Polarity::Positive:
-            current = Polarity::Negative;
-            break;
-        case Polarity::Negative:
-            current = Polarity::Positive;
-            break;
-        default:
-            break;
-        }
-    }
-
-    bool visit(TypeId ty, const FunctionType& ft) override
-    {
-        flip();
-        traverse(ft.argTypes);
-
-        flip();
-        traverse(ft.retTypes);
-
-        return false;
-    }
-
-    // bool visit(TypeId ty, const TableType& tt) override
-    // {
-
-    // }
-
-    bool visit(TypeId ty, const ExternType&) override
-    {
-        return false;
-    }
-};
-
 void ConstraintSolver::initFreeTypeTracking()
 {
     for (auto c : this->constraints)
@@ -777,7 +760,7 @@ void ConstraintSolver::initFreeTypeTracking()
         unsolvedConstraints.emplace_back(c);
         NotNull<const Constraint> borrow{c.get()};
 
-        auto [types, typePacks] = c->getMaybeMutatedTypes();
+        auto [types, typePacks] = c->getMaybeMutatedTypesIn(arena);
 
         for (auto ty : types)
         {
@@ -828,20 +811,28 @@ void ConstraintSolver::generalizeOneType(TypeId ty)
     if (!freeTy)
         return;
 
-    if (FFlag::LuauRemovePrimitiveTypeConstraintAndSubtypingUnifier)
+    if (auto bindTo = resolvePrimitiveLiteral(*freeTy); bindTo && ty != *bindTo)
     {
-        if (auto bindTo = resolvePrimitiveLiteral(*freeTy); bindTo && ty != *bindTo)
-        {
-            emplaceType<BoundType>(asMutable(ty), *bindTo);
+        emplaceType<BoundType>(asMutable(ty), *bindTo);
 
-            if (FFlag::DebugLuauLogSolver)
-                printf("Eagerly generalized literal %s (now %s)\n", saveme.c_str(), toString(ty, opts).c_str());
+        if (FFlag::DebugLuauLogSolver)
+            printf("Eagerly generalized literal %s (now %s)\n", saveme.c_str(), toString(ty, opts).c_str());
 
-            return;
-        }
+        return;
     }
 
-    TypeId* functionType = scopeToFunction->find(freeTy->scope);
+    TypeId* functionType = nullptr;
+
+    if (FFlag::LuauTraverseScopeToFunction)
+    {
+        for (auto scope = freeTy->scope; !functionType && scope; scope = scope->parent.get())
+            functionType = scopeToFunction->find(scope);
+    }
+    else
+    {
+        functionType = scopeToFunction->find(freeTy->scope);
+    }
+
     if (!functionType)
         return;
 
@@ -867,7 +858,7 @@ void ConstraintSolver::bind(NotNull<const Constraint> constraint, TypeId ty, Typ
 
     // This follow shouldn't be needed, but if for some reason we end up
     // with a bound type, we want to also follow it when doing this
-    // occurence check.
+    // occurrence check.
     if (follow(ty) == boundTo)
     {
         auto freshTy = freshType(arena, builtinTypes, constraint->scope, Polarity::Mixed);
@@ -892,7 +883,7 @@ void ConstraintSolver::bind(NotNull<const Constraint> constraint, TypePackId tp,
 
     if (occursCheck(tp, boundTo) == OccursCheckResult::Fail)
     {
-        if (FFlag::DebugLuauCyclicRequireTypeInference)
+        if (FFlag::LuauCyclicRequireTypeInference)
             reportError(InternalError{"Attempted to create a type pack cycle"}, constraint->location, *constraint->moduleName);
         else
             DEPRECATED_reportError(InternalError{"Attempted to create a type pack cycle"}, constraint->location);
@@ -906,33 +897,8 @@ void ConstraintSolver::bind(NotNull<const Constraint> constraint, TypePackId tp,
     unblock(tp, constraint->location);
 }
 
-template<typename T, typename... Args>
-void ConstraintSolver::DEPRECATED_emplace(NotNull<const Constraint> constraint, TypeId ty, Args&&... args)
-{
-    static_assert(!std::is_same_v<T, BoundType>, "cannot use `emplace<BoundType>`! use `bind`");
-
-    LUAU_ASSERT(get<BlockedType>(ty) || get<FreeType>(ty) || get<PendingExpansionType>(ty));
-    LUAU_ASSERT(canMutate(ty, constraint));
-
-    emplaceType<T>(asMutable(ty), std::forward<Args>(args)...);
-    unblock(ty, constraint->location);
-}
-
-template<typename T, typename... Args>
-void ConstraintSolver::DEPRECATED_emplace(NotNull<const Constraint> constraint, TypePackId tp, Args&&... args)
-{
-    static_assert(!std::is_same_v<T, BoundTypePack>, "cannot use `emplace<BoundTypePack>`! use `bind`");
-
-    LUAU_ASSERT(get<BlockedTypePack>(tp) || get<FreeTypePack>(tp));
-    LUAU_ASSERT(canMutate(tp, constraint));
-
-    emplaceTypePack<T>(asMutable(tp), std::forward<Args>(args)...);
-    unblock(tp, constraint->location);
-}
-
 bool ConstraintSolver::tryDispatch(NotNull<const Constraint> constraint, bool force)
 {
-
     LUAU_ASSERT(force || !cgraph->hasUnsolvedDependencies(constraint.get()));
     bool success = false;
 
@@ -943,19 +909,15 @@ bool ConstraintSolver::tryDispatch(NotNull<const Constraint> constraint, bool fo
     else if (auto gc = get<GeneralizationConstraint>(*constraint))
         success = tryDispatch(*gc, constraint);
     else if (auto ic = get<IterableConstraint>(*constraint))
-        success = tryDispatch(*ic, constraint, force);
+        success = tryDispatch(*ic, constraint);
     else if (auto nc = get<NameConstraint>(*constraint))
         success = tryDispatch(*nc, constraint);
     else if (auto taec = get<TypeAliasExpansionConstraint>(*constraint))
         success = tryDispatch(*taec, constraint);
     else if (auto fcc = get<FunctionCallConstraint>(*constraint))
-        success = tryDispatch(*fcc, constraint, force);
+        success = tryDispatch(*fcc, constraint);
     else if (auto fcc = get<FunctionCheckConstraint>(*constraint))
-        success = tryDispatch(*fcc, constraint, force);
-    else if (auto fcc = get<DEPRECATED_PrimitiveTypeConstraint>(*constraint); !FFlag::LuauRemovePrimitiveTypeConstraintAndSubtypingUnifier && fcc)
-    {
-        success = DEPRECATED_tryDispatch(*fcc, constraint);
-    }
+        success = tryDispatch(*fcc, constraint);
     else if (auto hpc = get<HasPropConstraint>(*constraint))
         success = tryDispatch(*hpc, constraint);
     else if (auto spc = get<HasIndexerConstraint>(*constraint))
@@ -969,7 +931,7 @@ bool ConstraintSolver::tryDispatch(NotNull<const Constraint> constraint, bool fo
     else if (auto rc = get<ReduceConstraint>(*constraint))
         success = tryDispatch(*rc, constraint, force);
     else if (auto rpc = get<ReducePackConstraint>(*constraint))
-        success = tryDispatch(*rpc, constraint, force);
+        success = tryDispatch(*rpc, constraint);
     else if (auto eqc = get<EqualityConstraint>(*constraint))
         success = tryDispatch(*eqc, constraint);
     else if (auto sc = get<SimplifyConstraint>(*constraint))
@@ -979,7 +941,7 @@ bool ConstraintSolver::tryDispatch(NotNull<const Constraint> constraint, bool fo
     else if (auto esgc = get<TypeInstantiationConstraint>(*constraint))
         success = tryDispatch(*esgc, constraint);
     else if (auto ptc = get<PushTypeConstraint>(*constraint))
-        success = tryDispatch(*ptc, constraint, force);
+        success = tryDispatch(*ptc, constraint);
     else
         LUAU_ASSERT(false);
 
@@ -1022,7 +984,7 @@ bool ConstraintSolver::tryDispatch(const GeneralizationConstraint& c, NotNull<co
     std::optional<TypeId> generalizedTy = generalize(NotNull{arena}, builtinTypes, constraint->scope, generalizedTypes, c.sourceType);
     if (!generalizedTy)
     {
-        if (FFlag::DebugLuauCyclicRequireTypeInference)
+        if (FFlag::LuauCyclicRequireTypeInference)
             reportError(CodeTooComplex{}, constraint->location, *constraint->moduleName);
         else
             DEPRECATED_reportError(CodeTooComplex{}, constraint->location);
@@ -1047,7 +1009,7 @@ bool ConstraintSolver::tryDispatch(const GeneralizationConstraint& c, NotNull<co
     }
     else
     {
-        if (FFlag::DebugLuauCyclicRequireTypeInference)
+        if (FFlag::LuauCyclicRequireTypeInference)
             reportError(CodeTooComplex{}, constraint->location, *constraint->moduleName);
         else
             DEPRECATED_reportError(CodeTooComplex{}, constraint->location);
@@ -1070,13 +1032,15 @@ bool ConstraintSolver::tryDispatch(const GeneralizationConstraint& c, NotNull<co
                 GeneralizationResult<TypeId> res = generalizeType(arena, builtinTypes, constraint->scope, ty, params);
                 if (res.resourceLimitsExceeded)
                 {
-                    if (FFlag::DebugLuauCyclicRequireTypeInference)
-                        reportError(CodeTooComplex{}, constraint->scope->location, *constraint->moduleName); // FIXME: We don't have a very good location for this.
+                    if (FFlag::LuauCyclicRequireTypeInference)
+                        reportError(
+                            CodeTooComplex{}, constraint->scope->location, *constraint->moduleName
+                        ); // FIXME: We don't have a very good location for this.
                     else
                         DEPRECATED_reportError(CodeTooComplex{}, constraint->scope->location); // FIXME: We don't have a very good location for this.
                 }
             }
-            else if (get<TableType>(ty))
+            else if (auto tt = get<TableType>(ty))
                 sealTable(constraint->scope, ty);
 
             unblock(ty, constraint->location);
@@ -1117,7 +1081,7 @@ bool ConstraintSolver::tryDispatch(const GeneralizationConstraint& c, NotNull<co
     return true;
 }
 
-bool ConstraintSolver::tryDispatch(const IterableConstraint& c, NotNull<const Constraint> constraint, bool force)
+bool ConstraintSolver::tryDispatch(const IterableConstraint& c, NotNull<const Constraint> constraint)
 {
     /*
      * for .. in loops can play out in a bunch of different ways depending on
@@ -1145,13 +1109,6 @@ bool ConstraintSolver::tryDispatch(const IterableConstraint& c, NotNull<const Co
 
     auto block_ = [&](auto&& t)
     {
-        if (force)
-        {
-            // If we haven't figured out the type of the iteratee by now,
-            // there's nothing we can do.
-            return true;
-        }
-
         block(t, constraint);
         return false;
     };
@@ -1229,7 +1186,7 @@ bool ConstraintSolver::tryDispatch(const IterableConstraint& c, NotNull<const Co
     }
 
     else
-        return tryDispatchIterableTable(iterator.head[0], c, constraint, force);
+        return tryDispatchIterableTable(iterator.head[0], c, constraint);
 
     return true;
 }
@@ -1259,15 +1216,8 @@ bool ConstraintSolver::tryDispatch(const NameConstraint& c, NotNull<const Constr
         if (itf.foundInfiniteType)
         {
             constraint->scope->invalidTypeAliases[c.name] = constraint->location;
-            if (FFlag::LuauFixInfiniteTypeRedundantBind)
-            {
-                if (get<BlockedType>(target) || get<FreeType>(target) || get<PendingExpansionType>(target))
-                    bind(constraint, target, builtinTypes->errorType);
-            }
-            else
-            {
+            if (get<BlockedType>(target) || get<FreeType>(target) || get<PendingExpansionType>(target))
                 bind(constraint, target, builtinTypes->errorType);
-            }
             return true;
         }
     }
@@ -1309,7 +1259,7 @@ bool ConstraintSolver::tryDispatch(const TypeAliasExpansionConstraint& c, NotNul
         // We do this check here to ensure that we don't bind an alias to itself
         if (occursCheck(cTarget, result))
         {
-            if (FFlag::DebugLuauCyclicRequireTypeInference)
+            if (FFlag::LuauCyclicRequireTypeInference)
                 reportError(OccursCheckFailed{}, constraint->location, *constraint->moduleName);
             else
                 DEPRECATED_reportError(OccursCheckFailed{}, constraint->location);
@@ -1326,7 +1276,7 @@ bool ConstraintSolver::tryDispatch(const TypeAliasExpansionConstraint& c, NotNul
 
     if (!tf.has_value())
     {
-        if (FFlag::DebugLuauCyclicRequireTypeInference)
+        if (FFlag::LuauCyclicRequireTypeInference)
             reportError(UnknownSymbol{petv->name.value, UnknownSymbol::Context::Type}, constraint->location, *constraint->moduleName);
         else
             DEPRECATED_reportError(UnknownSymbol{petv->name.value, UnknownSymbol::Context::Type}, constraint->location);
@@ -1334,48 +1284,48 @@ bool ConstraintSolver::tryDispatch(const TypeAliasExpansionConstraint& c, NotNul
         return true;
     }
 
-    // Adding ReduceConstraint on type function for the constraint solver
-    if (FFlag::LuauCloneTypeFunctionFromForeignArena)
-    {
-        if (const TypeFunctionInstanceType* tfit = get<TypeFunctionInstanceType>(follow(tf->type)))
-        {
-            TypeId toReduce = follow(tf->type);
+    // If the type function itself is still blocked, we have to wait for it
+    // Not using 'isBlocked' as this constraint has special handling of pending and TypeFunctionInstanceType
+    if (get<BlockedType>(follow(tf->type)))
+        return block(tf->type, constraint);
 
-            // If the type function instance belongs to a different arena (e.g. imported
-            // from another module), we must create a fresh copy in our arena so that
-            // the reducer can mutate it during reduction.
-            if (toReduce->owningArena != arena)
-            {
-                toReduce = arena->addType(TypeFunctionInstanceType{
+    // Adding ReduceConstraint on type function for the constraint solver
+    if (const TypeFunctionInstanceType* tfit = get<TypeFunctionInstanceType>(follow(tf->type)))
+    {
+        TypeId toReduce = follow(tf->type);
+
+        // If the type function instance belongs to a different arena (e.g. imported
+        // from another module), we must create a fresh copy in our arena so that
+        // the reducer can mutate it during reduction.
+        if (toReduce->owningArena != arena)
+        {
+            toReduce = arena->addType(
+                TypeFunctionInstanceType{
                     tfit->function,
                     tfit->typeArguments,
                     tfit->packArguments,
                     tfit->userFuncName,
                     tfit->userFuncData,
-                });
-
-                pushConstraint(NotNull(constraint->scope.get()), constraint->location, ReduceConstraint{toReduce}, constraint->moduleName);
-
-                if (tf->typeParams.empty() && tf->typePackParams.empty())
-                {
-                    bindResult(toReduce);
-                    return true;
                 }
-            }
-            else
-            {
+            );
+
+            if (FFlag::LuauCyclicRequireTypeInference)
                 pushConstraint(NotNull(constraint->scope.get()), constraint->location, ReduceConstraint{toReduce}, constraint->moduleName);
+            else
+                DEPRECATED_pushConstraint(NotNull(constraint->scope.get()), constraint->location, ReduceConstraint{toReduce});
+
+            if (tf->typeParams.empty() && tf->typePackParams.empty())
+            {
+                bindResult(toReduce);
+                return true;
             }
         }
-    }
-    else
-    {
-        if (get<TypeFunctionInstanceType>(follow(tf->type)))
+        else
         {
-            if (FFlag::DebugLuauCyclicRequireTypeInference)
-                pushConstraint(NotNull(constraint->scope.get()), constraint->location, ReduceConstraint{tf->type}, constraint->moduleName);
+            if (FFlag::LuauCyclicRequireTypeInference)
+                pushConstraint(NotNull(constraint->scope.get()), constraint->location, ReduceConstraint{toReduce}, constraint->moduleName);
             else
-                DEPRECATED_pushConstraint(NotNull(constraint->scope.get()), constraint->location, ReduceConstraint{tf->type});
+                DEPRECATED_pushConstraint(NotNull(constraint->scope.get()), constraint->location, ReduceConstraint{toReduce});
         }
     }
 
@@ -1386,7 +1336,7 @@ bool ConstraintSolver::tryDispatch(const TypeAliasExpansionConstraint& c, NotNul
     TypeId rhs = tf->type;
     if (occursCheck(lhs, rhs))
     {
-        if (FFlag::DebugLuauCyclicRequireTypeInference)
+        if (FFlag::LuauCyclicRequireTypeInference)
             reportError(OccursCheckFailed{}, constraint->location, *constraint->moduleName);
         else
             DEPRECATED_reportError(OccursCheckFailed{}, constraint->location);
@@ -1499,7 +1449,15 @@ bool ConstraintSolver::tryDispatch(const TypeAliasExpansionConstraint& c, NotNul
     // any child type function instantiations within the result in order for it
     // to be complete.
     InstantiationQueuer queuer{constraint->scope, constraint->location, this, constraint->moduleName};
+
     queuer.run(target);
+
+    // Instantiation arguments might contain pending expansion types as well
+    for (TypeId arg : typeArguments)
+        queuer.run(arg);
+    for (TypePackId arg : packArguments)
+        queuer.run(arg);
+
     if (target->persistent || target->owningArena != arena)
     {
         bindResult(target);
@@ -1547,7 +1505,7 @@ bool ConstraintSolver::tryDispatch(const TypeAliasExpansionConstraint& c, NotNul
 
         // This is a new type - redefine the location.
         ttv->definitionLocation = constraint->location;
-        ttv->definitionModuleName = FFlag::DebugLuauCyclicRequireTypeInference ? *constraint->moduleName : module->name;
+        ttv->definitionModuleName = FFlag::LuauCyclicRequireTypeInference ? *constraint->moduleName : module->name;
 
         ttv->instantiatedTypeParams = typeArguments;
         ttv->instantiatedTypePackParams = packArguments;
@@ -1577,7 +1535,7 @@ void ConstraintSolver::fillInDiscriminantTypes(NotNull<const Constraint> constra
     }
 }
 
-bool ConstraintSolver::tryDispatch(const FunctionCallConstraint& c, NotNull<const Constraint> constraint, bool force)
+bool ConstraintSolver::tryDispatch(const FunctionCallConstraint& c, NotNull<const Constraint> constraint)
 {
     TypeId fn = follow(c.fn);
     TypePackId argsPack = follow(c.argsPack);
@@ -1699,15 +1657,6 @@ bool ConstraintSolver::tryDispatch(const FunctionCallConstraint& c, NotNull<cons
         constraint->location
     };
 
-    DenseHashSet<TypeId> uniqueTypes{nullptr};
-    if (c.callSite)
-    {
-        if (FFlag::DebugLuauCyclicRequireTypeInference)
-            findUniqueTypes(NotNull{&uniqueTypes}, c.callSite->args, NotNull{c.astTypes});
-        else
-            findUniqueTypes(NotNull{&uniqueTypes}, c.callSite->args, NotNull{&module->astTypes});
-    }
-
     TypeId overloadToUse = fn;
 
     // If the function we have is already a function type, then there's no
@@ -1718,12 +1667,13 @@ bool ConstraintSolver::tryDispatch(const FunctionCallConstraint& c, NotNull<cons
             fn,
             argsPack,
             c.callSite ? c.callSite->func->location : Location{},
-            NotNull{&uniqueTypes},
             /* useFreeTypeBounds */ true
         );
 
         // For now we never retry as it's prohibitively expensive.
-        auto [overload, _constraints, _shouldRetry] = res.getUnambiguousOverload();
+        auto [overload, constraints, _shouldRetry] = res.getUnambiguousOverload();
+
+        LUAU_ASSERT(constraints.empty());
 
         if (overload)
         {
@@ -1760,9 +1710,6 @@ bool ConstraintSolver::tryDispatch(const FunctionCallConstraint& c, NotNull<cons
 
     if (!u2.genericSubstitutions.empty() || !u2.genericPackSubstitutions.empty())
     {
-        // TODO: Clip with LuauRemoveExtraSubtypingInstances
-        Subtyping subtyping_DEPRECATED{builtinTypes, arena, normalizer, typeFunctionRuntime, NotNull{&iceReporter}};
-
         // FIXME CLI-191965: Consider:
         //
         //  local tbl = {}
@@ -1802,7 +1749,7 @@ bool ConstraintSolver::tryDispatch(const FunctionCallConstraint& c, NotNull<cons
                     std::move(u2.genericSubstitutions),
                     // Intentional copy, could be by reference.
                     std::move(u2.genericPackSubstitutions),
-                    FFlag::LuauRemoveExtraSubtypingInstances ? subtyping : NotNull{&subtyping_DEPRECATED},
+                    subtyping,
                     constraint->scope,
                     clonedTy
                 ))
@@ -1814,7 +1761,7 @@ bool ConstraintSolver::tryDispatch(const FunctionCallConstraint& c, NotNull<cons
             }
             else
             {
-                if (FFlag::DebugLuauCyclicRequireTypeInference)
+                if (FFlag::LuauCyclicRequireTypeInference)
                     reportError(CodeTooComplex{}, constraint->location, *constraint->moduleName);
                 else
                     DEPRECATED_reportError(CodeTooComplex{}, constraint->location);
@@ -1826,21 +1773,15 @@ bool ConstraintSolver::tryDispatch(const FunctionCallConstraint& c, NotNull<cons
             auto newRetTp = getApproximateReturnTypeForFunctionCall(overloadToUse).value_or(builtinTypes->errorTypePack);
 
             std::optional<TypePackId> subst = instantiate2(
-                arena,
-                std::move(u2.genericSubstitutions),
-                std::move(u2.genericPackSubstitutions),
-                FFlag::LuauRemoveExtraSubtypingInstances ? subtyping : NotNull{&subtyping_DEPRECATED},
-                constraint->scope,
-                newRetTp
+                arena, std::move(u2.genericSubstitutions), std::move(u2.genericPackSubstitutions), subtyping, constraint->scope, newRetTp
             );
 
             if (subst)
                 retTp = *subst;
+            else if (FFlag::LuauCyclicRequireTypeInference)
+                reportError(CodeTooComplex{}, constraint->location, *constraint->moduleName);
             else
-                if (FFlag::DebugLuauCyclicRequireTypeInference)
-                    reportError(CodeTooComplex{}, constraint->location, *constraint->moduleName);
-                else
-                    DEPRECATED_reportError(CodeTooComplex{}, constraint->location);
+                DEPRECATED_reportError(CodeTooComplex{}, constraint->location);
         }
     }
 
@@ -1866,13 +1807,13 @@ bool ConstraintSolver::tryDispatch(const FunctionCallConstraint& c, NotNull<cons
         }
         break;
     case UnifyResult::TooComplex:
-        if (FFlag::DebugLuauCyclicRequireTypeInference)
+        if (FFlag::LuauCyclicRequireTypeInference)
             reportError(UnificationTooComplex{}, constraint->location, *constraint->moduleName);
         else
             DEPRECATED_reportError(UnificationTooComplex{}, constraint->location);
         break;
     case UnifyResult::OccursCheckFailed:
-        if (FFlag::DebugLuauCyclicRequireTypeInference)
+        if (FFlag::LuauCyclicRequireTypeInference)
             reportError(OccursCheckFailed{}, constraint->location, *constraint->moduleName);
         else
             DEPRECATED_reportError(OccursCheckFailed{}, constraint->location);
@@ -1881,14 +1822,13 @@ bool ConstraintSolver::tryDispatch(const FunctionCallConstraint& c, NotNull<cons
 
     InstantiationQueuer queuer{constraint->scope, constraint->location, this, constraint->moduleName};
     queuer.run(overloadToUse);
-    if (FFlag::LuauAlsoInstantiateInferredArguments)
-        queuer.run(argsPack);
+    queuer.run(argsPack);
     queuer.run(result);
 
     return true;
 }
 
-bool ConstraintSolver::tryDispatch(const FunctionCheckConstraint& c, NotNull<const Constraint> constraint, bool force)
+bool ConstraintSolver::tryDispatch(const FunctionCheckConstraint& c, NotNull<const Constraint> constraint)
 {
     TypeId fn = follow(c.fn);
     const TypePackId argsPack = follow(c.argsPack);
@@ -1898,22 +1838,6 @@ bool ConstraintSolver::tryDispatch(const FunctionCheckConstraint& c, NotNull<con
 
     if (isBlocked(argsPack))
         return true;
-
-    if (!FFlag::LuauRelaxConstraintOrderingForFunctionCheck)
-    {
-        // This is expensive as we need to traverse a (potentially large)
-        // literal up front in order to determine if there are any blocked
-        // types, otherwise we may run `matchTypeLiteral` multiple times,
-        // which right now may fail due to being non-idempotent (it
-        // destructively updates the underlying literal type).
-        auto blockedTypes = findBlockedArgTypesIn_DEPRECATED(c.callSite, c.astTypes);
-        for (TypeId ty : blockedTypes)
-        {
-            block(ty, constraint);
-        }
-        if (!blockedTypes.empty())
-            return false;
-    }
 
     // We know the type of the function and the arguments it expects to receive.
     // We also know the TypeIds of the actual arguments that will be passed.
@@ -1930,10 +1854,7 @@ bool ConstraintSolver::tryDispatch(const FunctionCheckConstraint& c, NotNull<con
     if (!ftv)
         return true;
 
-    DenseHashMap<TypeId, TypeId> replacements{nullptr};
-    DenseHashMap<TypePackId, TypePackId> replacementPacks{nullptr};
-
-    DenseHashSet<const void*> genericTypesAndPacks{nullptr};
+    DenseHashSet<const void*> genericTypesAndPacks;
 
     Unifier2 u2{arena, builtinTypes, constraint->scope, NotNull{&iceReporter}};
 
@@ -1942,29 +1863,18 @@ bool ConstraintSolver::tryDispatch(const FunctionCheckConstraint& c, NotNull<con
         // We may see non-generic types here, for example when evaluating a
         // recursive function call.
         if (auto gty = get<GenericType>(follow(generic)))
-        {
-            replacements[generic] = gty->polarity == Polarity::Negative ? builtinTypes->neverType : builtinTypes->unknownType;
             genericTypesAndPacks.insert(generic);
-        }
     }
 
     for (auto genericPack : ftv->genericPacks)
-    {
-        replacementPacks[genericPack] = builtinTypes->unknownTypePack;
         genericTypesAndPacks.insert(genericPack);
-    }
 
     // If this is a self call, the types will have more elements than the AST call.
     // We don't attempt to perform bidirectional inference on the self type.
     const size_t typeOffset = c.callSite->self ? 1 : 0;
 
-    const std::vector<TypeId> expectedArgs = FFlag::LuauBidirectionalInferenceVariadics
-                                                 ? extendTypePack(*arena, builtinTypes, ftv->argTypes, c.callSite->args.size + typeOffset).head
-                                                 : flatten(ftv->argTypes).first;
+    const std::vector<TypeId> expectedArgs = extendTypePack(*arena, builtinTypes, ftv->argTypes, c.callSite->args.size + typeOffset).head;
     const std::vector<TypeId> argPackHead = flatten(argsPack).first;
-
-    // TODO: Clip with LuauRemoveExtraSubtypingInstances
-    Subtyping subtyping_DEPRECATED{builtinTypes, arena, normalizer, typeFunctionRuntime, NotNull{&iceReporter}};
 
     for (size_t i = 0; i < c.callSite->args.size && i + typeOffset < expectedArgs.size() && i + typeOffset < argPackHead.size(); ++i)
     {
@@ -1972,15 +1882,7 @@ bool ConstraintSolver::tryDispatch(const FunctionCheckConstraint& c, NotNull<con
         AstExpr* expr = unwrapGroup(c.callSite->args.data[i]);
 
         PushTypeResult result = pushTypeInto(
-            c.astTypes,
-            c.astExpectedTypes,
-            NotNull{this},
-            constraint,
-            NotNull{&genericTypesAndPacks},
-            NotNull{&u2},
-            FFlag::LuauRemoveExtraSubtypingInstances ? subtyping : NotNull{&subtyping_DEPRECATED},
-            expectedArgTy,
-            expr
+            c.astTypes, c.astExpectedTypes, NotNull{this}, constraint, NotNull{&genericTypesAndPacks}, NotNull{&u2}, subtyping, expectedArgTy, expr
         );
 
         // Consider:
@@ -1995,22 +1897,23 @@ bool ConstraintSolver::tryDispatch(const FunctionCheckConstraint& c, NotNull<con
         // We need `keyof<Direction>` to reduce prior to inferring that the
         // arguments to `move` must generalize to their lower bounds. This
         // is how we ensure that ordering.
-        if (!force && !result.incompleteTypes.empty())
+        if (!result.incompleteTypes.empty())
         {
             for (const auto& [newExpectedTy, newTargetTy, newExpr] : result.incompleteTypes)
             {
-                NotNull<Constraint> addition = FFlag::DebugLuauCyclicRequireTypeInference
-                    ? pushConstraint(
-                        constraint->scope,
-                        constraint->location,
-                        PushTypeConstraint{newExpectedTy, newTargetTy, c.astTypes, c.astExpectedTypes, NotNull{newExpr}},
-                        constraint->moduleName
-                    )
-                    : DEPRECATED_pushConstraint(
-                        constraint->scope,
-                        constraint->location,
-                        PushTypeConstraint{newExpectedTy, newTargetTy, c.astTypes, c.astExpectedTypes, NotNull{newExpr}}
-                    );
+                NotNull<Constraint> addition =
+                    FFlag::LuauCyclicRequireTypeInference
+                        ? pushConstraint(
+                              constraint->scope,
+                              constraint->location,
+                              PushTypeConstraint{newExpectedTy, newTargetTy, c.astTypes, c.astExpectedTypes, NotNull{newExpr}},
+                              constraint->moduleName
+                          )
+                        : DEPRECATED_pushConstraint(
+                              constraint->scope,
+                              constraint->location,
+                              PushTypeConstraint{newExpectedTy, newTargetTy, c.astTypes, c.astExpectedTypes, NotNull{newExpr}}
+                          );
                 inheritBlocks(constraint, addition);
             }
         }
@@ -2030,44 +1933,11 @@ bool ConstraintSolver::tryDispatch(const FunctionCheckConstraint& c, NotNull<con
     // is how we ensure that ordering.
     for (auto& c : u2.incompleteSubtypes)
     {
-        NotNull<Constraint> addition = FFlag::DebugLuauCyclicRequireTypeInference
-            ? pushConstraint(constraint->scope, constraint->location, std::move(c), constraint->moduleName)
-            : DEPRECATED_pushConstraint(constraint->scope, constraint->location, std::move(c));
+        NotNull<Constraint> addition = FFlag::LuauCyclicRequireTypeInference
+                                           ? pushConstraint(constraint->scope, constraint->location, std::move(c), constraint->moduleName)
+                                           : DEPRECATED_pushConstraint(constraint->scope, constraint->location, std::move(c));
         inheritBlocks(constraint, addition);
     }
-
-    return true;
-}
-
-bool ConstraintSolver::DEPRECATED_tryDispatch(const DEPRECATED_PrimitiveTypeConstraint& c, NotNull<const Constraint> constraint)
-{
-    LUAU_ASSERT(!FFlag::LuauRemovePrimitiveTypeConstraintAndSubtypingUnifier);
-    std::optional<TypeId> expectedType = c.expectedType ? std::make_optional<TypeId>(follow(*c.expectedType)) : std::nullopt;
-    if (expectedType && (isBlocked(*expectedType) || get<PendingExpansionType>(*expectedType)))
-        return block(*expectedType, constraint);
-
-    const FreeType* freeType = get<FreeType>(follow(c.freeType));
-
-    // if this is no longer a free type, then we're done.
-    if (!freeType)
-        return true;
-
-    // We will wait if there are any other references to the free type mentioned here.
-    // This is probably the only thing that makes this not insane to do.
-    if (cgraph->DEPRECATED_hasStrictlyMoreThanOneDependency(c.freeType))
-    {
-        block(c.freeType, constraint);
-        return false;
-    }
-    TypeId bindTo = c.primitiveType;
-
-    if (freeType->upperBound != c.primitiveType && maybeSingleton(freeType->upperBound))
-        bindTo = freeType->lowerBound;
-    else if (expectedType && maybeSingleton(*expectedType))
-        bindTo = freeType->lowerBound;
-
-    auto ty = follow(c.freeType);
-    bind(constraint, ty, bindTo);
 
     return true;
 }
@@ -2091,8 +1961,18 @@ bool ConstraintSolver::tryDispatch(const HasPropConstraint& c, NotNull<const Con
         }
     }
 
+
     // It doesn't matter whether this type came from an indexer or not.
-    auto [blocked, result, _isIndex] = lookupTableProp(constraint, subjectType, c.prop, c.context, c.inConditional, c.suppressSimplification);
+    auto [blocked, result, _isIndex] = lookupTableProp(
+        constraint,
+        subjectType,
+        c.prop,
+        ValueContext::RValue,
+        c.inConditional,
+        c.suppressSimplification,
+        c.privateField ? &constraint->location : nullptr
+    );
+
     if (!blocked.empty())
     {
         for (TypeId blocked : blocked)
@@ -2102,6 +1982,7 @@ bool ConstraintSolver::tryDispatch(const HasPropConstraint& c, NotNull<const Con
     }
 
     bind(constraint, resultType, result.value_or(builtinTypes->anyType));
+
     return true;
 }
 
@@ -2111,7 +1992,7 @@ bool ConstraintSolver::tryDispatchHasIndexer(
     TypeId subjectType,
     TypeId indexType,
     TypeId resultType,
-    Set<TypeId>& seen
+    DenseHashSet<TypeId>& seen
 )
 {
     RecursionLimiter _rl{"ConstraintSolver::tryDispatchHasIndexer", &recursionDepth, FInt::LuauSolverRecursionLimit};
@@ -2143,23 +2024,14 @@ bool ConstraintSolver::tryDispatchHasIndexer(
         else if (auto mt = get<MetatableType>(follow(ft->upperBound)))
             return tryDispatchHasIndexer(recursionDepth, constraint, mt->table, indexType, resultType, seen);
 
-        if (FFlag::LuauRemoveConstraintSolverEmplace)
-        {
-            auto freeResult = freshType(arena, builtinTypes, ft->scope, Polarity::Mixed);
-            trackInteriorFreeType(ft->scope, freeResult);
-            bind(constraint, resultType, freeResult);
-            // We expect `resultType` to be followed later, so just reassign it here.
-            resultType = freeResult;
-        }
-        else
-        {
-            FreeType freeResult{ft->scope, builtinTypes->neverType, builtinTypes->unknownType, Polarity::Mixed};
-            DEPRECATED_emplace<FreeType>(constraint, resultType, freeResult);
-        }
+        auto freeResult = freshType(arena, builtinTypes, ft->scope, Polarity::Mixed);
+        trackInteriorFreeType(ft->scope, freeResult);
+        bind(constraint, resultType, freeResult);
+        // We expect `resultType` to be followed later, so just reassign it here.
+        resultType = freeResult;
 
-
-        TypeId upperBound =
-            arena->addType(TableType{/* props */ {}, TableIndexer{indexType, resultType}, TypeLevel{}, ft->scope, TableState::Unsealed});
+        const TableState ubState = TableState::Unsealed;
+        TypeId upperBound = arena->addType(TableType{/* props */ {}, TableIndexer{indexType, resultType}, TypeLevel{}, ft->scope, ubState});
 
         TypeId sr = follow(simplifyIntersection(constraint->scope, constraint->location, ft->upperBound, upperBound));
 
@@ -2183,18 +2055,9 @@ bool ConstraintSolver::tryDispatchHasIndexer(
         {
             // FIXME this is greedy.
 
-            if (FFlag::LuauRemoveConstraintSolverEmplace)
-            {
-                auto freeResult = freshType(arena, builtinTypes, tt->scope, Polarity::Mixed);
-                trackInteriorFreeType(tt->scope, freeResult);
-                bind(constraint, resultType, freeResult);
-            }
-            else
-            {
-                FreeType freeResult{tt->scope, builtinTypes->neverType, builtinTypes->unknownType, Polarity::Mixed};
-                DEPRECATED_emplace<FreeType>(constraint, resultType, freeResult);
-                trackInteriorFreeType(constraint->scope, resultType);
-            }
+            auto freeResult = freshType(arena, builtinTypes, tt->scope, Polarity::Mixed);
+            trackInteriorFreeType(tt->scope, freeResult);
+            bind(constraint, resultType, freeResult);
 
             tt->indexer = TableIndexer{indexType, resultType};
             return true;
@@ -2222,72 +2085,36 @@ bool ConstraintSolver::tryDispatchHasIndexer(
         // selection: for every type in the intersection where it is well typed
         // to index into _that_ type, we construct an intersection of said result
         // types.
-        if (FFlag::LuauRemoveConstraintSolverEmplace)
+        IntersectionBuilder ib{arena, builtinTypes};
+        bool success = false;
+
+        for (TypeId part : it)
         {
+            TypeId r = arena->addType(BlockedType{});
+            getMutable<BlockedType>(r)->setOwner(constraint.get());
 
-            IntersectionBuilder ib{arena, builtinTypes};
-            bool success = false;
+            bool ok = tryDispatchHasIndexer(recursionDepth, constraint, part, indexType, r, seen);
+            // If we've cut a recursive loop short, skip it.
+            if (!ok)
+                continue;
 
-            for (TypeId part : it)
+            r = follow(r);
+            if (!get<ErrorType>(r))
             {
-                TypeId r = arena->addType(BlockedType{});
-                getMutable<BlockedType>(r)->setOwner(constraint.get());
-
-                bool ok = tryDispatchHasIndexer(recursionDepth, constraint, part, indexType, r, seen);
-                // If we've cut a recursive loop short, skip it.
-                if (!ok)
-                    continue;
-
-                r = follow(r);
-                if (!get<ErrorType>(r))
-                {
-                    success = true;
-                    ib.add(r);
-                }
+                success = true;
+                ib.add(r);
             }
-
-            // We need to distinguish between the empty case (there
-            // were no valid indexable types) and the bottom type (one of the
-            // indexable result types was never). UnionBuilder will opt to
-            // only record that its seen a top type as an optimization. we
-            // add a flag to distinguish these cases.
-            if (success)
-                bind(constraint, resultType, ib.build());
-            else
-                bind(constraint, resultType, builtinTypes->errorType);
         }
+
+        // We need to distinguish between the empty case (there
+        // were no valid indexable types) and the bottom type (one of the
+        // indexable result types was never). UnionBuilder will opt to
+        // only record that its seen a top type as an optimization. we
+        // add a flag to distinguish these cases.
+        if (success)
+            bind(constraint, resultType, ib.build());
         else
-        {
-
-            Set<TypeId> parts{nullptr};
-            for (TypeId part : it)
-                parts.insert(follow(part));
-
-            Set<TypeId> results{nullptr};
-
-            for (TypeId part : parts)
-            {
-                TypeId r = arena->addType(BlockedType{});
-                getMutable<BlockedType>(r)->setOwner(constraint.get());
-
-                bool ok = tryDispatchHasIndexer(recursionDepth, constraint, part, indexType, r, seen);
-                // If we've cut a recursive loop short, skip it.
-                if (!ok)
-                    continue;
-
-                r = follow(r);
-                if (!get<ErrorType>(r))
-                    results.insert(r);
-            }
-
-            if (0 == results.size())
-                bind(constraint, resultType, builtinTypes->errorType);
-            else if (1 == results.size())
-                bind(constraint, resultType, *results.begin());
-            else
-                DEPRECATED_emplace<IntersectionType>(constraint, resultType, std::vector(results.begin(), results.end()));
-        }
-
+            bind(constraint, resultType, builtinTypes->errorType);
 
         return true;
     }
@@ -2295,69 +2122,33 @@ bool ConstraintSolver::tryDispatchHasIndexer(
     {
         // Indexing into a union of types means constructing a union of
         // results: we don't know _which_ type it could be.
-        if (FFlag::LuauRemoveConstraintSolverEmplace)
+        UnionBuilder ub{arena, builtinTypes};
+        bool success = false;
+
+        for (TypeId option : ut)
         {
-            UnionBuilder ub{arena, builtinTypes};
-            bool success = false;
+            TypeId r = arena->addType(BlockedType{});
+            getMutable<BlockedType>(r)->setOwner(constraint.get());
 
-            for (TypeId option : ut)
-            {
-                TypeId r = arena->addType(BlockedType{});
-                getMutable<BlockedType>(r)->setOwner(constraint.get());
+            bool ok = tryDispatchHasIndexer(recursionDepth, constraint, option, indexType, r, seen);
+            // If we've cut a recursive loop short, skip it.
+            if (!ok)
+                continue;
 
-                bool ok = tryDispatchHasIndexer(recursionDepth, constraint, option, indexType, r, seen);
-                // If we've cut a recursive loop short, skip it.
-                if (!ok)
-                    continue;
-
-                r = follow(r);
-                success = true;
-                ub.add(r);
-            }
-
-            // We need to distinguish between the empty case (there
-            // were no valid indexable types) and the top type (one of the
-            // indexable result types was unknown). UnionBuilder will opt to
-            // only record that its seen a top type as an optimization. we
-            // add a flag to distinguish these cases.
-            if (success)
-                bind(constraint, resultType, ub.build());
-            else
-                bind(constraint, resultType, builtinTypes->errorType);
+            r = follow(r);
+            success = true;
+            ub.add(r);
         }
+
+        // We need to distinguish between the empty case (there
+        // were no valid indexable types) and the top type (one of the
+        // indexable result types was unknown). UnionBuilder will opt to
+        // only record that its seen a top type as an optimization. we
+        // add a flag to distinguish these cases.
+        if (success)
+            bind(constraint, resultType, ub.build());
         else
-        {
-
-            Set<TypeId> parts{nullptr};
-            for (TypeId part : ut)
-                parts.insert(follow(part));
-
-            Set<TypeId> results{nullptr};
-
-            for (TypeId part : parts)
-            {
-                TypeId r = arena->addType(BlockedType{});
-                getMutable<BlockedType>(r)->setOwner(constraint.get());
-
-                bool ok = tryDispatchHasIndexer(recursionDepth, constraint, part, indexType, r, seen);
-                // If we've cut a recursive loop short, skip it.
-                if (!ok)
-                    continue;
-
-                r = follow(r);
-                results.insert(r);
-            }
-
-            if (0 == results.size())
-                bind(constraint, resultType, builtinTypes->errorType);
-            else if (1 == results.size())
-            {
-                TypeId firstResult = *results.begin();
-                bind(constraint, resultType, firstResult);
-            }
-            else
-                DEPRECATED_emplace<UnionType>(constraint, resultType, std::vector(results.begin(), results.end()));
-        }
+            bind(constraint, resultType, builtinTypes->errorType);
 
         return true;
     }
@@ -2413,7 +2204,7 @@ bool ConstraintSolver::tryDispatch(const HasIndexerConstraint& c, NotNull<const 
         return block(*btf.blocked, constraint);
     int recursionDepth = 0;
 
-    Set<TypeId> seen{nullptr};
+    DenseHashSet<TypeId> seen;
 
     auto result = tryDispatchHasIndexer(recursionDepth, constraint, subjectType, indexType, c.resultType, seen);
 
@@ -2448,6 +2239,28 @@ bool ConstraintSolver::tryDispatch(const AssignPropConstraint& c, NotNull<const 
 
     if (auto lhsExternType = get<ExternType>(lhsType))
     {
+        if (FFlag::DebugLuauUserDefinedClasses && c.privateField)
+        {
+            // lhsType could be an extern type which needs to index with brackets
+            if (!lhsExternType->relation)
+            {
+                bind(constraint, c.propType, builtinTypes->anyType);
+                return true;
+            }
+
+            if (const TypeId* propType = lookupPrivateProp(lhsExternType, propName, constraint->location))
+            {
+                bind(constraint, c.propType, *propType);
+                unify(constraint, rhsType, c.propType);
+                return true;
+            }
+            else
+            {
+                bind(constraint, c.propType, builtinTypes->anyType);
+                return true;
+            }
+        }
+
         const Property* prop = lookupExternTypeProp(lhsExternType, propName);
         if (!prop || !prop->writeTy.has_value())
         {
@@ -2460,11 +2273,21 @@ bool ConstraintSolver::tryDispatch(const AssignPropConstraint& c, NotNull<const 
         return true;
     }
 
+    if (FFlag::DebugLuauUserDefinedClasses && c.privateField)
+    {
+        bind(constraint, c.propType, builtinTypes->anyType);
+        unify(constraint, lhsType, builtinTypes->objectType);
+        return true;
+    }
+
     if (auto lhsFree = getMutable<FreeType>(lhsType))
     {
+
         auto lhsFreeUpperBound = follow(lhsFree->upperBound);
 
-        const auto [blocked, maybeTy, isIndex] = lookupTableProp(constraint, lhsType, propName, ValueContext::LValue);
+        const auto [blocked, maybeTy, isIndex] =
+            lookupTableProp(constraint, lhsType, propName, ValueContext::LValue, /* inConditional */ false, /* suppressSimplification */ false);
+
         if (!blocked.empty())
         {
             for (TypeId t : blocked)
@@ -2498,7 +2321,9 @@ bool ConstraintSolver::tryDispatch(const AssignPropConstraint& c, NotNull<const 
 
     // Handle the case that lhsType is a table that already has the property or
     // a matching indexer. This also handles unions and intersections.
-    const auto [blocked, maybeTy, isIndex] = lookupTableProp(constraint, lhsType, propName, ValueContext::LValue);
+    const auto [blocked, maybeTy, isIndex] =
+        lookupTableProp(constraint, lhsType, propName, ValueContext::LValue, /* inConditional */ false, /* suppressSimplification */ false);
+
     if (!blocked.empty())
     {
         for (TypeId t : blocked)
@@ -2685,7 +2510,6 @@ bool ConstraintSolver::tryDispatch(const AssignIndexConstraint& c, NotNull<const
 
     if (auto lhsIntersection = getMutable<IntersectionType>(lhsType))
     {
-
         TypeIds parts;
 
         for (TypeId t : lhsIntersection)
@@ -2726,6 +2550,47 @@ bool ConstraintSolver::tryDispatch(const AssignIndexConstraint& c, NotNull<const
         TypeId res = simplifyIntersection(constraint->scope, constraint->location, std::move(parts));
 
         unify(constraint, rhsType, res);
+    }
+
+    if (FFlag::LuauAssignIndexHandlesUnions)
+    {
+        if (const UnionType* lhsUnion = get<UnionType>(lhsType))
+        {
+            TypeIds indexParts, indexResultParts;
+            for (TypeId t : lhsUnion)
+            {
+                t = follow(t);
+                if (const TableType* tbl = get<TableType>(t))
+                {
+                    if (tbl->indexer)
+                    {
+                        indexParts.insert(tbl->indexer->indexType);
+                        indexResultParts.insert(tbl->indexer->indexResultType);
+                    }
+                }
+                else if (const ExternType* ex = get<ExternType>(t))
+                {
+                    for (; ex != nullptr; ex = get<ExternType>(ex->parent))
+                    {
+                        if (ex->indexer)
+                        {
+                            indexParts.insert(ex->indexer->indexType);
+                            indexResultParts.insert(ex->indexer->indexResultType);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            TypeId index = simplifyIntersection(constraint->scope, constraint->location, std::move(indexParts));
+            unify(constraint, indexType, index);
+
+            TypeId indexResult = simplifyIntersection(constraint->scope, constraint->location, std::move(indexResultParts));
+            unify(constraint, rhsType, indexResult);
+            bind(constraint, c.propType, indexResult);
+
+            return true;
+        }
     }
 
     // Other types do not support index assignment.
@@ -2800,7 +2665,6 @@ bool ConstraintSolver::tryDispatch(const UnpackConstraint& c, NotNull<const Cons
 bool ConstraintSolver::tryDispatch(const ReduceConstraint& c, NotNull<const Constraint> constraint, bool force)
 {
     TypeId ty = follow(c.ty);
-
     TypeFunctionContext context{NotNull{this}, constraint->scope, constraint, subtyping};
     FunctionGraphReductionResult result = reduceTypeFunctions(ty, constraint->location, NotNull{&context}, force);
 
@@ -2828,7 +2692,7 @@ bool ConstraintSolver::tryDispatch(const ReduceConstraint& c, NotNull<const Cons
     {
         for (auto& message : result.messages)
         {
-            if (FFlag::DebugLuauCyclicRequireTypeInference)
+            if (FFlag::LuauCyclicRequireTypeInference)
                 reportError(std::move(message.data), message.location, *constraint->moduleName);
             else
                 DEPRECATED_reportError(std::move(message));
@@ -2856,12 +2720,12 @@ bool ConstraintSolver::tryDispatch(const ReduceConstraint& c, NotNull<const Cons
     return reductionFinished;
 }
 
-bool ConstraintSolver::tryDispatch(const ReducePackConstraint& c, NotNull<const Constraint> constraint, bool force)
+bool ConstraintSolver::tryDispatch(const ReducePackConstraint& c, NotNull<const Constraint> constraint)
 {
     TypePackId tp = follow(c.tp);
 
     TypeFunctionContext context{NotNull{this}, constraint->scope, constraint, subtyping};
-    FunctionGraphReductionResult result = reduceTypeFunctions(tp, constraint->location, NotNull{&context}, force);
+    FunctionGraphReductionResult result = reduceTypeFunctions(tp, constraint->location, NotNull{&context}, false);
 
     for (TypeId r : result.reducedTypes)
         unblock(r, constraint->location);
@@ -2871,7 +2735,7 @@ bool ConstraintSolver::tryDispatch(const ReducePackConstraint& c, NotNull<const 
 
     bool reductionFinished = result.blockedTypes.empty() && result.blockedPacks.empty();
 
-    if (force || reductionFinished)
+    if (reductionFinished)
     {
         // if we're completely dispatching this constraint, we want to record any uninhabited type functions to unblock.
         for (auto error : result.errors)
@@ -2882,9 +2746,6 @@ bool ConstraintSolver::tryDispatch(const ReducePackConstraint& c, NotNull<const 
                 uninhabitedTypeFunctions.insert(utpf->tp);
         }
     }
-
-    if (force)
-        return true;
 
     for (TypeId b : result.blockedTypes)
         block(b, constraint);
@@ -2897,9 +2758,47 @@ bool ConstraintSolver::tryDispatch(const ReducePackConstraint& c, NotNull<const 
 
 bool ConstraintSolver::tryDispatch(const EqualityConstraint& c, NotNull<const Constraint> constraint)
 {
-    unify(constraint, c.resultType, c.assignmentType);
-    unify(constraint, c.assignmentType, c.resultType);
-    return true;
+    if (FFlag::LuauEqualityConstraintBinds)
+    {
+        // TODO CLI-234809: This is fairly conservative as it only fires when
+        // one free type is unbound. Consider something like:
+        //
+        //  ('a <: number | string) ~ ('b <: string | boolean)
+        //
+        // ... in this case, we could consider a new free type 'c that has the
+        // upper bound `(number | string) & (string | boolean)` => `string`.
+        // Additionally, we could perform this check in the Unifier itself, so
+        // that this can be observed as, say, a result of two subtype constraints
+        // and not a single equality constraint.
+        auto hasNoBounds = [](const FreeType* ft) {
+            return is<NeverType>(follow(ft->lowerBound)) && is<UnknownType>(follow(ft->upperBound));
+        };
+
+        auto resultType = follow(c.resultType);
+        auto assignmentType = follow(c.assignmentType);
+
+        if (auto ft = get<FreeType>(resultType); ft && hasNoBounds(ft))
+        {
+            bind(constraint, resultType, assignmentType);
+            return true;
+        }
+
+        if (auto ft = get<FreeType>(assignmentType); ft && hasNoBounds(ft))
+        {
+            bind(constraint, assignmentType, resultType);
+            return true;
+        }
+
+        unify(constraint, resultType, assignmentType);
+        unify(constraint, assignmentType, resultType);
+        return true;
+    }
+    else
+    {
+        unify(constraint, c.resultType, c.assignmentType);
+        unify(constraint, c.assignmentType, c.resultType);
+        return true;
+    }
 }
 
 struct FindAllUnionMembers : TypeOnceVisitor
@@ -3014,19 +2913,16 @@ bool ConstraintSolver::tryDispatch(const PushFunctionTypeConstraint& c, NotNull<
     if (!expectedFn || !fn)
         return true;
 
-    if (FFlag::LuauInstantiateFunctionTypeBeforePush)
+    if (auto instantiated = instantiate(builtinTypes, arena, NotNull{&limits}, constraint->scope, c.expectedFunctionType))
     {
-        if (auto instantiated = instantiate(builtinTypes, arena, NotNull{&limits}, constraint->scope, c.expectedFunctionType))
-        {
-            expectedFn = get<FunctionType>(*instantiated);
-            // If we had a function type before, we better have a function type after.
-            LUAU_ASSERT(expectedFn);
-        }
-        else
-        {
-            // If instantiate fails, just bail.
-            return true;
-        }
+        expectedFn = get<FunctionType>(*instantiated);
+        // If we had a function type before, we better have a function type after.
+        LUAU_ASSERT(expectedFn);
+    }
+    else
+    {
+        // If instantiate fails, just bail.
+        return true;
     }
 
     auto expectedParams = begin(expectedFn->argTypes);
@@ -3053,18 +2949,15 @@ bool ConstraintSolver::tryDispatch(const PushFunctionTypeConstraint& c, NotNull<
     {
         // Annotations should be respected above all else, if we see one bail.
         // A non-free-type is unexpected, so also bail.
-        if (!c.expr->args.data[idx]->annotation && get<FreeType>(*params) &&
-            (FFlag::LuauInstantiateFunctionTypeBeforePush || !ContainsAnyGeneric_DEPRECATED::hasAnyGeneric(*expectedParams)))
-        {
+        if (!c.expr->args.data[idx]->annotation && get<FreeType>(*params))
             bind(constraint, *params, *expectedParams);
-        }
+
         expectedParams++;
         params++;
         idx++;
     }
 
-    if (!c.expr->returnAnnotation && get<FreeTypePack>(fn->retTypes) &&
-        (FFlag::LuauInstantiateFunctionTypeBeforePush || !ContainsAnyGeneric_DEPRECATED::hasAnyGeneric(expectedFn->retTypes)))
+    if (!c.expr->returnAnnotation && get<FreeTypePack>(fn->retTypes))
         bind(constraint, fn->retTypes, expectedFn->retTypes);
 
     return true;
@@ -3118,7 +3011,7 @@ TypeId ConstraintSolver::instantiateFunctionType(
         return functionTypeId;
     }
 
-    DenseHashMap<TypeId, TypeId> replacements{nullptr};
+    DenseHashMap<TypeId, TypeId> replacements;
     auto typeParametersIter = ft->generics.begin();
 
     for (const TypeId typeArgument : typeArguments)
@@ -3136,7 +3029,7 @@ TypeId ConstraintSolver::instantiateFunctionType(
         replacements[*typeParametersIter++] = freshType(arena, builtinTypes, scope, Polarity::Mixed);
     }
 
-    DenseHashMap<TypePackId, TypePackId> replacementPacks{nullptr};
+    DenseHashMap<TypePackId, TypePackId> replacementPacks;
     auto typePackParametersIter = ft->genericPacks.begin();
 
     for (const TypePackId typePackArgument : typePackArguments)
@@ -3174,61 +3067,47 @@ TypeId ConstraintSolver::instantiateFunctionType(
     return *result;
 }
 
-bool ConstraintSolver::tryDispatch(const PushTypeConstraint& c, NotNull<const Constraint> constraint, bool force)
+bool ConstraintSolver::tryDispatch(const PushTypeConstraint& c, NotNull<const Constraint> constraint)
 {
     Unifier2 u2{arena, builtinTypes, constraint->scope, NotNull{&iceReporter}, &uninhabitedTypeFunctions};
-    // Clip with LuauRemoveExtraSubtypingInstances
-    Subtyping subtyping_DEPRECATED{builtinTypes, arena, normalizer, typeFunctionRuntime, NotNull{&iceReporter}};
 
     // NOTE: If we don't do this check up front, we almost immediately start
     // spawning tons of push type constraints. It's pretty important.
     if (isBlocked(c.expectedType))
     {
         block(c.expectedType, constraint);
-        // If we're forcing this constraint and the expected type is blocked, we
-        // should just bail.
-        return force;
+        return false;
     }
 
-    DenseHashSet<const void*> empty{nullptr};
+    DenseHashSet<const void*> empty;
     PushTypeResult result = pushTypeInto(
-        c.astTypes,
-        c.astExpectedTypes,
-        NotNull{this},
-        NotNull{constraint},
-        NotNull{&empty},
-        NotNull{&u2},
-        FFlag::LuauRemoveExtraSubtypingInstances ? subtyping : NotNull{&subtyping_DEPRECATED},
-        c.expectedType,
-        c.expr
+        c.astTypes, c.astExpectedTypes, NotNull{this}, NotNull{constraint}, NotNull{&empty}, NotNull{&u2}, subtyping, c.expectedType, c.expr
     );
 
-    // If we're forcing this constraint, just early exit: we can continue
-    // inferring the rest of the file, we might just error when we shouldn't.
-    if (force || result.incompleteTypes.empty())
+    if (result.incompleteTypes.empty())
         return true;
 
     for (auto [newExpectedTy, newTargetTy, newExpr] : result.incompleteTypes)
     {
-        NotNull<Constraint> addition = FFlag::DebugLuauCyclicRequireTypeInference
-            ? pushConstraint(
-                constraint->scope,
-                constraint->location,
-                PushTypeConstraint{newExpectedTy, newTargetTy, c.astTypes, c.astExpectedTypes, NotNull{newExpr}},
-                constraint->moduleName
-            )
-            : DEPRECATED_pushConstraint(
-                constraint->scope,
-                constraint->location,
-                PushTypeConstraint{newExpectedTy, newTargetTy, c.astTypes, c.astExpectedTypes, NotNull{newExpr}}
-            );
+        NotNull<Constraint> addition = FFlag::LuauCyclicRequireTypeInference
+                                           ? pushConstraint(
+                                                 constraint->scope,
+                                                 constraint->location,
+                                                 PushTypeConstraint{newExpectedTy, newTargetTy, c.astTypes, c.astExpectedTypes, NotNull{newExpr}},
+                                                 constraint->moduleName
+                                             )
+                                           : DEPRECATED_pushConstraint(
+                                                 constraint->scope,
+                                                 constraint->location,
+                                                 PushTypeConstraint{newExpectedTy, newTargetTy, c.astTypes, c.astExpectedTypes, NotNull{newExpr}}
+                                             );
         inheritBlocks(constraint, addition);
     }
 
     return true;
 }
 
-bool ConstraintSolver::tryDispatchIterableTable(TypeId iteratorTy, const IterableConstraint& c, NotNull<const Constraint> constraint, bool force)
+bool ConstraintSolver::tryDispatchIterableTable(TypeId iteratorTy, const IterableConstraint& c, NotNull<const Constraint> constraint)
 {
     iteratorTy = follow(iteratorTy);
 
@@ -3241,7 +3120,7 @@ bool ConstraintSolver::tryDispatchIterableTable(TypeId iteratorTy, const Iterabl
         TypeId tableTy = arena->addType(TableType{TableState::Sealed, {}, constraint->scope});
         getMutable<TableType>(tableTy)->indexer = TableIndexer{keyTy, valueTy};
 
-        if (FFlag::DebugLuauCyclicRequireTypeInference)
+        if (FFlag::LuauCyclicRequireTypeInference)
             pushConstraint(constraint->scope, constraint->location, SubtypeConstraint{iteratorTy, tableTy}, constraint->moduleName);
         else
             DEPRECATED_pushConstraint(constraint->scope, constraint->location, SubtypeConstraint{iteratorTy, tableTy});
@@ -3299,18 +3178,17 @@ bool ConstraintSolver::tryDispatchIterableTable(TypeId iteratorTy, const Iterabl
          *
          * We should eventually introduce a type function to talk about iteration.
          */
-        if (iteratorTable->state == TableState::Free && !force)
+        if (iteratorTable->state == TableState::Free)
             return block(iteratorTy, constraint);
 
         if (iteratorTable->indexer)
         {
             std::vector<TypeId> expectedVariables;
             // Add an intersection ReduceConstraint for the indexer result type to denote it can't be nil
-            const TypeId intersectionWithNotNil = arena->addTypeFunction(
-                builtinTypes->typeFunctions->intersectFunc, {iteratorTable->indexer->indexResultType, builtinTypes->notNilType}
-            );
+            const TypeId intersectionWithNotNil =
+                arena->addTypeFunction(builtinTypes->typeFunctions->refineFunc, {iteratorTable->indexer->indexResultType, builtinTypes->notNilType});
 
-            if (FFlag::DebugLuauCyclicRequireTypeInference)
+            if (FFlag::LuauCyclicRequireTypeInference)
                 pushConstraint(constraint->scope, constraint->location, ReduceConstraint{intersectionWithNotNil}, constraint->moduleName);
             else
                 DEPRECATED_pushConstraint(constraint->scope, constraint->location, ReduceConstraint{intersectionWithNotNil});
@@ -3369,7 +3247,7 @@ bool ConstraintSolver::tryDispatchIterableTable(TypeId iteratorTy, const Iterabl
                 }
                 else
                 {
-                    if (FFlag::DebugLuauCyclicRequireTypeInference)
+                    if (FFlag::LuauCyclicRequireTypeInference)
                         reportError(UnificationTooComplex{}, constraint->location, *constraint->moduleName);
                     else
                         DEPRECATED_reportError(UnificationTooComplex{}, constraint->location);
@@ -3382,7 +3260,7 @@ bool ConstraintSolver::tryDispatchIterableTable(TypeId iteratorTy, const Iterabl
         }
         else
         {
-            if (FFlag::DebugLuauCyclicRequireTypeInference)
+            if (FFlag::LuauCyclicRequireTypeInference)
                 reportError(UnificationTooComplex{}, constraint->location, *constraint->moduleName);
             else
                 DEPRECATED_reportError(UnificationTooComplex{}, constraint->location);
@@ -3391,7 +3269,14 @@ bool ConstraintSolver::tryDispatchIterableTable(TypeId iteratorTy, const Iterabl
     else if (auto iteratorMetatable = get<MetatableType>(iteratorTy))
     {
         // If the metatable does not contain a `__iter` metamethod, then we iterate over the table part of the metatable.
-        return tryDispatchIterableTable(iteratorMetatable->table, c, constraint, force);
+        // If we encounter a degenerate metatable, where table points to the original type, then don't recurse.
+        if (FFlag::LuauIterableMetatableSelfReference && follow(iteratorMetatable->table) == iteratorTy)
+        {
+            unpack(builtinTypes->errorType);
+            return true;
+        }
+
+        return tryDispatchIterableTable(iteratorMetatable->table, c, constraint);
     }
     else if (auto primitiveTy = get<PrimitiveType>(iteratorTy); primitiveTy && primitiveTy->type == PrimitiveType::Type::Table)
         unpack(builtinTypes->unknownType);
@@ -3417,9 +3302,12 @@ bool ConstraintSolver::tryDispatchIterableFunction(TypeId nextTy, TypeId tableTy
 
     TypePackId variablesPack = arena->addTypePack(BlockedTypePack{});
 
-    auto callConstraint = FFlag::DebugLuauCyclicRequireTypeInference
-        ? pushConstraint(constraint->scope, constraint->location, FunctionCallConstraint{nextTy, tableTyPack, variablesPack}, constraint->moduleName)
-        : DEPRECATED_pushConstraint(constraint->scope, constraint->location, FunctionCallConstraint{nextTy, tableTyPack, variablesPack});
+    auto callConstraint =
+        FFlag::LuauCyclicRequireTypeInference
+            ? pushConstraint(
+                  constraint->scope, constraint->location, FunctionCallConstraint{nextTy, tableTyPack, variablesPack}, constraint->moduleName
+              )
+            : DEPRECATED_pushConstraint(constraint->scope, constraint->location, FunctionCallConstraint{nextTy, tableTyPack, variablesPack});
 
     getMutable<BlockedTypePack>(variablesPack)->owner = callConstraint.get();
 
@@ -3437,9 +3325,9 @@ NotNull<const Constraint> ConstraintSolver::unpackAndAssign(
     NotNull<const Constraint> constraint
 )
 {
-    auto c = FFlag::DebugLuauCyclicRequireTypeInference
-        ? pushConstraint(constraint->scope, constraint->location, UnpackConstraint{destTypes, srcTypes}, constraint->moduleName)
-        : DEPRECATED_pushConstraint(constraint->scope, constraint->location, UnpackConstraint{destTypes, srcTypes});
+    auto c = FFlag::LuauCyclicRequireTypeInference
+                 ? pushConstraint(constraint->scope, constraint->location, UnpackConstraint{destTypes, srcTypes}, constraint->moduleName)
+                 : DEPRECATED_pushConstraint(constraint->scope, constraint->location, UnpackConstraint{destTypes, srcTypes});
 
     for (TypeId t : destTypes)
     {
@@ -3457,304 +3345,425 @@ TablePropLookupResult ConstraintSolver::lookupTableProp(
     const std::string& propName,
     ValueContext context,
     bool inConditional,
-    bool suppressSimplification
+    bool suppressSimplification,
+    const Location* location
 )
 {
-    Set<TypeId> seen{nullptr};
-    return lookupTableProp(constraint, subjectType, propName, context, inConditional, suppressSimplification, seen);
+    LUAU_ASSERT(FFlag::DebugLuauUserDefinedClasses || !location);
+    DenseHashMap<TypeId, std::optional<std::pair<TypeId, bool>>> cache;
+    TypeIds blockedTypes;
+
+    if (auto result =
+            lookupTablePropHelper(constraint, subjectType, propName, context, blockedTypes, cache, inConditional, suppressSimplification, location))
+    {
+        return {blockedTypes.take(), result->first, result->second};
+    }
+
+    return {blockedTypes.take(), std::nullopt, false};
 }
 
-TablePropLookupResult ConstraintSolver::lookupTableProp(
+
+std::optional<std::pair<TypeId, bool>> ConstraintSolver::lookupTablePropHelper(
     NotNull<const Constraint> constraint,
     TypeId subjectType,
     const std::string& propName,
     ValueContext context,
+    TypeIds& blockedTypes,
+    DenseHashMap<TypeId, std::optional<std::pair<TypeId, bool>>>& cache,
     bool inConditional,
     bool suppressSimplification,
-    Set<TypeId>& seen
+    const Location* location
 )
 {
-    if (seen.contains(subjectType))
-        return {};
-
-    ScopedSeenSet<Set<TypeId>, TypeId> ss{seen, subjectType};
+    LUAU_ASSERT(FFlag::DebugLuauUserDefinedClasses || location == nullptr);
 
     subjectType = follow(subjectType);
 
-    if (isBlocked(subjectType))
-        return {{subjectType}, std::nullopt};
-    else if (get<AnyType>(subjectType) || get<NeverType>(subjectType) || (FFlag::LuauIndexingIntoErrorGivesError && get<ErrorType>(subjectType)))
+    if (auto entry = cache.find(subjectType))
+        return *entry;
+
+    cache[subjectType] = std::nullopt;
+
+    auto aux = [&]() -> std::optional<std::pair<TypeId, bool>>
     {
-        return {{}, subjectType};
-    }
-    else if (auto ttv = getMutable<TableType>(subjectType))
-    {
-        if (auto prop = ttv->props.find(propName); prop != ttv->props.end())
+        if (isBlocked(subjectType))
         {
-            switch (context)
-            {
-            case ValueContext::RValue:
-                if (auto rt = prop->second.readTy)
-                    return {{}, rt};
-                break;
-            case ValueContext::LValue:
-                if (auto wt = prop->second.writeTy)
-                    return {{}, wt};
-                break;
-            }
+            blockedTypes.insert(subjectType);
+            return std::nullopt;
         }
-
-        if (ttv->indexer)
+        else if (get<AnyType>(subjectType) || get<NeverType>(subjectType) || get<ErrorType>(subjectType))
         {
-            if (isBlocked(ttv->indexer->indexType))
-                return {{ttv->indexer->indexType}, std::nullopt, true};
-
-            // CLI-169235: This is silly but this needs to use the same
-            // logic as `index<_, _>`
-            TypeId fauxLiteral = arena->addType(SingletonType{StringSingleton{propName}});
-            if (fastIsSubtype(fauxLiteral, ttv->indexer->indexType))
-                return {/* blockedTypes */ {}, ttv->indexer->indexResultType, /* isIndex */ true};
+            return {{subjectType, false}};
         }
-
-        if (ttv->state == TableState::Free)
+        else if (auto ttv = getMutable<TableType>(subjectType))
         {
-            TypeId result = freshType(arena, builtinTypes, ttv->scope, Polarity::Mixed);
-            trackInteriorFreeType(ttv->scope, result);
-            switch (context)
+            if (FFlag::DebugLuauUserDefinedClasses && location != nullptr)
+                return std::nullopt;
+
+            if (auto prop = ttv->props.find(propName); prop != ttv->props.end())
             {
-            case ValueContext::RValue:
-                ttv->props[propName].readTy = result;
-                break;
-            case ValueContext::LValue:
-                if (auto it = ttv->props.find(propName); it != ttv->props.end() && it->second.isReadOnly())
+                switch (context)
                 {
-                    // We do infer read-only properties, but we do not infer
-                    // separate read and write types.
-                    //
-                    // If we encounter a case where a free table has a read-only
-                    // property that we subsequently sense a write to, we make
-                    // the judgement that the property is read-write and that
-                    // both the read and write types are the same.
+                case ValueContext::RValue:
+                    if (auto rt = prop->second.readTy)
+                        return {{*rt, false}};
+                    break;
+                case ValueContext::LValue:
+                    if (auto wt = prop->second.writeTy)
+                        return {{*wt, false}};
+                    break;
+                }
+            }
 
-                    Property& prop = it->second;
+            if (ttv->indexer)
+            {
+                if (isBlocked(ttv->indexer->indexType))
+                {
+                    blockedTypes.insert(ttv->indexer->indexType);
+                    return std::nullopt;
+                }
 
-                    prop.writeTy = prop.readTy;
-                    return {{}, *prop.readTy};
+                // CLI-169235: This is silly but this needs to use the same
+                // logic as `index<_, _>`
+                TypeId fauxLiteral = arena->addType(SingletonType{StringSingleton{propName}});
+                if (fastIsSubtype(fauxLiteral, ttv->indexer->indexType))
+                    return {{ttv->indexer->indexResultType, true}};
+            }
+
+            if (ttv->state == TableState::Free)
+            {
+                TypeId result = freshType(arena, builtinTypes, ttv->scope, Polarity::Mixed);
+                trackInteriorFreeType(ttv->scope, result);
+                switch (context)
+                {
+                case ValueContext::RValue:
+                    ttv->props[propName].readTy = result;
+                    break;
+                case ValueContext::LValue:
+                    if (auto it = ttv->props.find(propName); it != ttv->props.end() && it->second.isReadOnly())
+                    {
+                        // We do infer read-only properties, but we do not infer
+                        // separate read and write types.
+                        //
+                        // If we encounter a case where a free table has a read-only
+                        // property that we subsequently sense a write to, we make
+                        // the judgement that the property is read-write and that
+                        // both the read and write types are the same.
+
+                        Property& prop = it->second;
+
+                        prop.writeTy = prop.readTy;
+                        return {{*prop.readTy, false}};
+                    }
+                    else
+                        ttv->props[propName] = Property::rw(result);
+
+                    break;
+                }
+                return {{result, false}};
+            }
+
+            // If we are in a conditional context, we treat the property as present
+            // and `unknown` because we may be _refining_ a table to include that
+            // property.
+            if (inConditional)
+                return {{builtinTypes->unknownType, false}};
+        }
+        else if (auto mt = get<MetatableType>(subjectType); mt && context == ValueContext::LValue)
+        {
+            // TODO __newindex: CLI-199848
+            return lookupTablePropHelper(
+                constraint, mt->table, propName, context, blockedTypes, cache, inConditional, suppressSimplification, location
+            );
+        }
+        else if (auto mt = get<MetatableType>(subjectType); mt && context == ValueContext::RValue)
+        {
+            auto result =
+                lookupTablePropHelper(constraint, mt->table, propName, context, blockedTypes, cache, inConditional, suppressSimplification, location);
+            if (result || !blockedTypes.empty())
+                return result;
+
+            TypeId mtt = follow(mt->metatable);
+
+            if (get<BlockedType>(mtt))
+            {
+                blockedTypes.insert(mtt);
+                return {};
+            }
+            else if (auto metatable = get<TableType>(mtt))
+            {
+                auto indexProp = metatable->props.find("__index");
+                if (indexProp == metatable->props.end())
+                    return result;
+
+                // TODO: __index can be an overloaded function.
+
+                // if the property is write-only, then surely we cannot read from it.
+                if (indexProp->second.isWriteOnly())
+                    return {{builtinTypes->errorType, false}};
+
+                TypeId indexType = follow(*indexProp->second.readTy);
+
+                if (auto ft = get<FunctionType>(indexType))
+                {
+                    TypePack rets = extendTypePack(*arena, builtinTypes, ft->retTypes, 1);
+                    if (1 == rets.head.size())
+                        return {{rets.head[0], false}};
+                    else
+                    {
+                        // This should probably be an error: We need the first result of the MT.__index method,
+                        // but it returns 0 values.  See CLI-68672
+                        return {{builtinTypes->nilType, false}};
+                    }
                 }
                 else
-                    ttv->props[propName] = Property::rw(result);
-
-                break;
+                    return lookupTablePropHelper(
+                        constraint, indexType, propName, context, blockedTypes, cache, inConditional, suppressSimplification, location
+                    );
             }
-            return {{}, result};
+            else if (get<MetatableType>(mtt))
+            {
+                return lookupTablePropHelper(
+                    constraint, mtt, propName, context, blockedTypes, cache, inConditional, suppressSimplification, location
+                );
+            }
         }
-
-        // if we are in a conditional context, we treat the property as present and `unknown` because
-        // we may be _refining_ a table to include that property. we will want to revisit this a bit
-        // in the future once luau has support for exact tables since this only applies when inexact.
-        if (inConditional)
-            return {{}, builtinTypes->unknownType};
-    }
-    else if (auto mt = get<MetatableType>(subjectType); FFlag::LuauFixPropReadsOnMetatableTypes && mt && context == ValueContext::LValue)
-    {
-        // TODO __newindex: CLI-199848
-        return lookupTableProp(constraint, mt->table, propName, context, inConditional, suppressSimplification, seen);
-    }
-    else if (auto mt = get<MetatableType>(subjectType); mt && context == ValueContext::RValue)
-    {
-        auto result = lookupTableProp(constraint, mt->table, propName, context, inConditional, suppressSimplification, seen);
-        if (!result.blockedTypes.empty() || result.propType)
-            return result;
-
-        TypeId mtt = follow(mt->metatable);
-
-        if (get<BlockedType>(mtt))
-            return {{mtt}, std::nullopt};
-        else if (auto metatable = get<TableType>(mtt))
+        else if (auto ct = get<ExternType>(subjectType))
         {
+            if (FFlag::DebugLuauUserDefinedClasses && location != nullptr)
+            {
+                if (const TypeId* propType = lookupPrivateProp(ct, propName, *location))
+                    return {{*propType, false}};
+                return std::nullopt;
+            }
+
+            if (auto p = lookupExternTypeProp(ct, propName))
+            {
+                switch (context)
+                {
+                case ValueContext::RValue:
+                    if (p->readTy)
+                        return {{*p->readTy, false}};
+                    break;
+                case ValueContext::LValue:
+                    if (p->writeTy)
+                        return {{*p->writeTy, false}};
+                    break;
+                default:
+                    LUAU_UNREACHABLE();
+                }
+                return std::nullopt;
+            }
+
+            if (FFlag::DebugLuauUserDefinedClasses)
+            {
+                if (ct->metatable)
+                {
+                    if (const TableType* tt = get<TableType>(*ct->metatable))
+                    {
+                        // For user-defined classes, the instance metatable holds metamethods (e.g. __add)
+                        // directly in its props rather than under an __index table.
+                        if (auto prop = tt->props.find(propName); prop != tt->props.end())
+                        {
+                            switch (context)
+                            {
+                            case ValueContext::RValue:
+                                if (prop->second.readTy)
+                                    return {{*prop->second.readTy, false}};
+                                break;
+                            case ValueContext::LValue:
+                                if (prop->second.writeTy)
+                                    return {{*prop->second.writeTy, false}};
+                                break;
+                            default:
+                                LUAU_UNREACHABLE();
+                            }
+                            return std::nullopt;
+                        }
+                    }
+                }
+            }
+
+            if (ct->indexer)
+                return {{ct->indexer->indexResultType, true}};
+        }
+        else if (auto pt = get<PrimitiveType>(subjectType); pt && pt->metatable)
+        {
+            const TableType* metatable = get<TableType>(follow(*pt->metatable));
+            LUAU_ASSERT(metatable);
+
             auto indexProp = metatable->props.find("__index");
             if (indexProp == metatable->props.end())
-                return {{}, result.propType};
-
-            // TODO: __index can be an overloaded function.
+                return std::nullopt;
 
             // if the property is write-only, then surely we cannot read from it.
             if (indexProp->second.isWriteOnly())
-                return {{}, builtinTypes->errorType};
+                return {{builtinTypes->errorType, false}};
 
-            TypeId indexType = follow(*indexProp->second.readTy);
-
-            if (auto ft = get<FunctionType>(indexType))
+            return lookupTablePropHelper(
+                constraint, *indexProp->second.readTy, propName, context, blockedTypes, cache, inConditional, suppressSimplification, location
+            );
+        }
+        else if (auto ft = get<FreeType>(subjectType))
+        {
+            // If we see a private field access, we just bind to the top object type and give up
+            if (FFlag::DebugLuauUserDefinedClasses && location != nullptr)
             {
-                TypePack rets = extendTypePack(*arena, builtinTypes, ft->retTypes, 1);
-                if (1 == rets.head.size())
-                    return {{}, rets.head[0]};
-                else
+                unify(constraint, subjectType, builtinTypes->objectType);
+                return std::nullopt;
+            }
+
+            const TypeId upperBound = follow(ft->upperBound);
+
+            if (get<TableType>(upperBound) || get<PrimitiveType>(upperBound))
+            {
+                // Here, res is empty if res is a sealed table or a primitive that lacks the property.
+                // When this happens, we still want to add to the upper bound of the type.
+                if (auto res = lookupTablePropHelper(
+                        constraint, upperBound, propName, context, blockedTypes, cache, inConditional, suppressSimplification, location
+                    ))
+                    return res;
+            }
+
+            NotNull<Scope> scope{ft->scope};
+
+            const TypeId newUpperBound = arena->addType(TableType{TableState::Free, TypeLevel{}, scope});
+
+            trackInteriorFreeType(constraint->scope, newUpperBound);
+
+            TableType* tt = getMutable<TableType>(newUpperBound);
+            LUAU_ASSERT(tt);
+            TypeId propType = freshType(arena, builtinTypes, scope, Polarity::Mixed);
+            trackInteriorFreeType(scope, propType);
+
+            switch (context)
+            {
+            case ValueContext::RValue:
+                tt->props[propName] = Property::readonly(propType);
+                break;
+            case ValueContext::LValue:
+                tt->props[propName] = Property::rw(propType);
+                break;
+            }
+
+            unify(constraint, subjectType, newUpperBound);
+
+            return {{propType, false}};
+        }
+        else if (auto utv = get<UnionType>(subjectType))
+        {
+            std::set<TypeId> options;
+
+            if (context == ValueContext::LValue)
+            {
+                bool isIndex = true;
+
+                for (TypeId ty : utv)
                 {
-                    // This should probably be an error: We need the first result of the MT.__index method,
-                    // but it returns 0 values.  See CLI-68672
-                    return {{}, builtinTypes->nilType};
+                    if (auto res = lookupTablePropHelper(
+                            constraint, ty, propName, context, blockedTypes, cache, inConditional, suppressSimplification, location
+                        ))
+                    {
+                        options.insert(res->first);
+                        isIndex &= res->second;
+                    }
                 }
+
+
+                // If we're in an lvalue context, we need the common type here,
+                // so if there are more than one result types then we mint an
+                // intersection.
+
+                if (options.empty())
+                    return std::nullopt;
+                else if (options.size() == 1)
+                    return {{*begin(options), isIndex}};
+                else if (options.size() == 2 && !suppressSimplification)
+                {
+                    TypeId one = *begin(options);
+                    TypeId two = *(++begin(options));
+
+                    return {{simplifyIntersection(constraint->scope, constraint->location, one, two), isIndex}};
+                }
+                else
+                    return {{arena->addType(IntersectionType{std::vector<TypeId>(begin(options), end(options))}), isIndex}};
             }
             else
-                return lookupTableProp(constraint, indexType, propName, context, inConditional, suppressSimplification, seen);
-        }
-        else if (get<MetatableType>(mtt))
-            return lookupTableProp(constraint, mtt, propName, context, inConditional, suppressSimplification, seen);
-    }
-    else if (auto ct = get<ExternType>(subjectType))
-    {
-        if (auto p = lookupExternTypeProp(ct, propName))
-            return {{}, context == ValueContext::RValue ? p->readTy : p->writeTy};
-
-        if (FFlag::DebugLuauUserDefinedClasses)
-        {
-            if (ct->metatable)
             {
-                if (const TableType* tt = get<TableType>(*ct->metatable))
+                LUAU_ASSERT(context == ValueContext::RValue);
+                bool isIndex = false;
+
+                for (TypeId ty : utv)
                 {
-                    // For user-defined classes, the instance metatable holds metamethods (e.g. __add)
-                    // directly in its props rather than under an __index table.
-                    if (auto prop = tt->props.find(propName); prop != tt->props.end())
-                        return {{}, context == ValueContext::RValue ? prop->second.readTy : prop->second.writeTy};
+                    if (auto res = lookupTablePropHelper(
+                            constraint, ty, propName, context, blockedTypes, cache, inConditional, suppressSimplification, location
+                        ))
+                    {
+                        options.insert(res->first);
+                        isIndex |= res->second;
+                    }
                 }
+
+                if (options.empty())
+                    return std::nullopt;
+                else if (options.size() == 1)
+                    return {{*begin(options), isIndex}};
+                else if (options.size() == 2 && !suppressSimplification)
+                {
+                    TypeId one = *begin(options);
+                    TypeId two = *(++begin(options));
+
+                    return {{simplifyUnion(constraint->scope, constraint->location, one, two), isIndex}};
+                }
+                else
+                    return {{arena->addType(UnionType{std::vector<TypeId>(begin(options), end(options))}), isIndex}};
             }
         }
-
-        if (ct->indexer)
+        else if (auto itv = get<IntersectionType>(subjectType))
         {
-            return {{}, ct->indexer->indexResultType, /* isIndex = */ true};
+            std::set<TypeId> options;
+            bool isIndex = true;
+
+            for (TypeId ty : itv)
+            {
+                if (auto res = lookupTablePropHelper(
+                        constraint, ty, propName, context, blockedTypes, cache, inConditional, suppressSimplification, location
+                    ))
+                {
+
+                    options.insert(res->first);
+                    isIndex &= res->second;
+                }
+            }
+
+            if (options.empty())
+                return std::nullopt;
+            else if (options.size() == 1)
+                return {{*begin(options), isIndex}};
+            else if (options.size() == 2 && !suppressSimplification)
+            {
+                TypeId one = *begin(options);
+                TypeId two = *(++begin(options));
+                return {{simplifyIntersection(constraint->scope, constraint->location, one, two), isIndex}};
+            }
+            else
+                return {{arena->addType(IntersectionType{std::vector<TypeId>(begin(options), end(options))}), isIndex}};
         }
-    }
-    else if (auto pt = get<PrimitiveType>(subjectType); pt && pt->metatable)
-    {
-        const TableType* metatable = get<TableType>(follow(*pt->metatable));
-        LUAU_ASSERT(metatable);
-
-        auto indexProp = metatable->props.find("__index");
-        if (indexProp == metatable->props.end())
-            return {{}, std::nullopt};
-
-        // if the property is write-only, then surely we cannot read from it.
-        if (indexProp->second.isWriteOnly())
-            return {{}, builtinTypes->errorType};
-
-        return lookupTableProp(constraint, *indexProp->second.readTy, propName, context, inConditional, suppressSimplification, seen);
-    }
-    else if (auto ft = get<FreeType>(subjectType))
-    {
-        const TypeId upperBound = follow(ft->upperBound);
-
-        if (get<TableType>(upperBound) || get<PrimitiveType>(upperBound))
+        else if (auto pt = get<PrimitiveType>(subjectType))
         {
-            TablePropLookupResult res = lookupTableProp(constraint, upperBound, propName, context, inConditional, suppressSimplification, seen);
-            // Here, res.propType is empty if res is a sealed table or a primitive that lacks the property.
-            // When this happens, we still want to add to the upper bound of the type.
-            if (res.propType)
-                return res;
-        }
-
-        NotNull<Scope> scope{ft->scope};
-
-        const TypeId newUpperBound = arena->addType(TableType{TableState::Free, TypeLevel{}, scope});
-
-        trackInteriorFreeType(constraint->scope, newUpperBound);
-
-        TableType* tt = getMutable<TableType>(newUpperBound);
-        LUAU_ASSERT(tt);
-        TypeId propType = freshType(arena, builtinTypes, scope, Polarity::Mixed);
-        trackInteriorFreeType(scope, propType);
-
-        switch (context)
-        {
-        case ValueContext::RValue:
-            tt->props[propName] = Property::readonly(propType);
-            break;
-        case ValueContext::LValue:
-            tt->props[propName] = Property::rw(propType);
-            break;
+            // if we are in a conditional context, we treat the property as present
+            // and `unknown` because we may be _refining_ a table to include that
+            // property.
+            if (inConditional && pt->type == PrimitiveType::Table)
+                return {{builtinTypes->unknownType, false}};
         }
 
-        unify(constraint, subjectType, newUpperBound);
+        return std::nullopt;
+    };
 
-        return {{}, propType};
-    }
-    else if (auto utv = get<UnionType>(subjectType))
-    {
-        std::vector<TypeId> blocked;
-        std::set<TypeId> options;
-
-        for (TypeId ty : utv)
-        {
-            auto result = lookupTableProp(constraint, ty, propName, context, inConditional, suppressSimplification, seen);
-            blocked.insert(blocked.end(), result.blockedTypes.begin(), result.blockedTypes.end());
-            if (result.propType)
-                options.insert(*result.propType);
-        }
-
-        if (!blocked.empty())
-            return {std::move(blocked), std::nullopt};
-
-        if (options.empty())
-            return {{}, std::nullopt};
-        else if (options.size() == 1)
-            return {{}, *begin(options)};
-        else if (options.size() == 2 && !suppressSimplification)
-        {
-            TypeId one = *begin(options);
-            TypeId two = *(++begin(options));
-
-            // if we're in an lvalue context, we need the _common_ type here.
-            if (context == ValueContext::LValue)
-                return {{}, simplifyIntersection(constraint->scope, constraint->location, one, two)};
-
-            return {{}, simplifyUnion(constraint->scope, constraint->location, one, two)};
-        }
-        // if we're in an lvalue context, we need the _common_ type here.
-        else if (context == ValueContext::LValue)
-            return {{}, arena->addType(IntersectionType{std::vector<TypeId>(begin(options), end(options))})};
-        else
-            return {{}, arena->addType(UnionType{std::vector<TypeId>(begin(options), end(options))})};
-    }
-    else if (auto itv = get<IntersectionType>(subjectType))
-    {
-        std::vector<TypeId> blocked;
-        std::set<TypeId> options;
-
-        for (TypeId ty : itv)
-        {
-            auto result = lookupTableProp(constraint, ty, propName, context, inConditional, suppressSimplification, seen);
-            blocked.insert(blocked.end(), result.blockedTypes.begin(), result.blockedTypes.end());
-            if (result.propType)
-                options.insert(*result.propType);
-        }
-
-        if (!blocked.empty())
-            return {std::move(blocked), std::nullopt};
-
-        if (options.empty())
-            return {{}, std::nullopt};
-        else if (options.size() == 1)
-            return {{}, *begin(options)};
-        else if (options.size() == 2 && !suppressSimplification)
-        {
-            TypeId one = *begin(options);
-            TypeId two = *(++begin(options));
-            return {{}, simplifyIntersection(constraint->scope, constraint->location, one, two)};
-        }
-        else
-            return {{}, arena->addType(IntersectionType{std::vector<TypeId>(begin(options), end(options))})};
-    }
-    else if (auto pt = get<PrimitiveType>(subjectType))
-    {
-        // if we are in a conditional context, we treat the property as present and `unknown` because
-        // we may be _refining_ a table to include that property. we will want to revisit this a bit
-        // in the future once luau has support for exact tables since this only applies when inexact.
-        if (inConditional && pt->type == PrimitiveType::Table)
-            return {{}, builtinTypes->unknownType};
-    }
-
-    return {{}, std::nullopt};
+    auto result = aux();
+    cache[subjectType] = result;
+    return result;
 }
 
 template<typename TID>
@@ -3762,87 +3771,39 @@ bool ConstraintSolver::unify(NotNull<const Constraint> constraint, TID subTy, TI
 {
     static_assert(std::is_same_v<TID, TypeId> || std::is_same_v<TID, TypePackId>);
 
-    if (FFlag::LuauRemovePrimitiveTypeConstraintAndSubtypingUnifier)
+    Unifier2 u2{arena, builtinTypes, constraint->scope, NotNull{&iceReporter}, &uninhabitedTypeFunctions};
+    auto result = u2.unify(subTy, superTy);
+
+    for (auto&& cv : u2.incompleteSubtypes)
+        if (FFlag::LuauCyclicRequireTypeInference)
+            inheritBlocks(constraint, pushConstraint(constraint->scope, constraint->location, std::move(cv), constraint->moduleName));
+        else
+            inheritBlocks(constraint, DEPRECATED_pushConstraint(constraint->scope, constraint->location, std::move(cv)));
+
+    for (const auto& [ty, newUpperBounds] : u2.expandedFreeTypes)
     {
-        Unifier2 u2{arena, builtinTypes, constraint->scope, NotNull{&iceReporter}, &uninhabitedTypeFunctions};
-        auto result = u2.unify(subTy, superTy);
-
-        for (auto&& cv : u2.incompleteSubtypes)
-            if (FFlag::DebugLuauCyclicRequireTypeInference)
-                inheritBlocks(constraint, pushConstraint(constraint->scope, constraint->location, std::move(cv), constraint->moduleName));
-            else
-                inheritBlocks(constraint, DEPRECATED_pushConstraint(constraint->scope, constraint->location, std::move(cv)));
-
-        for (const auto& [ty, newUpperBounds] : u2.expandedFreeTypes)
-        {
-            auto& upperBounds = upperBoundContributors[ty];
-            for (auto newUpperBound : newUpperBounds)
-                upperBounds.emplace_back(constraint->location, newUpperBound);
-        }
-
-        switch (result)
-        {
-        case UnifyResult::OccursCheckFailed:
-            if (FFlag::DebugLuauCyclicRequireTypeInference)
-                reportError(OccursCheckFailed{}, constraint->location, *constraint->moduleName);
-            else
-                DEPRECATED_reportError(OccursCheckFailed{}, constraint->location);
-            return false;
-        case UnifyResult::TooComplex:
-            if (FFlag::DebugLuauCyclicRequireTypeInference)
-                reportError(UnificationTooComplex{}, constraint->location, *constraint->moduleName);
-            else
-                DEPRECATED_reportError(UnificationTooComplex{}, constraint->location);
-            return false;
-        case UnifyResult::Ok:
-        default:
-            return true;
-        }
+        auto& upperBounds = upperBoundContributors[ty];
+        for (auto newUpperBound : newUpperBounds)
+            upperBounds.emplace_back(constraint->location, newUpperBound);
     }
-    else
+
+    switch (result)
     {
-        Subtyping subtyping{builtinTypes, arena, normalizer, typeFunctionRuntime, NotNull{&iceReporter}};
-        SubtypingUnifier stu{arena, builtinTypes, NotNull{&iceReporter}};
-        SubtypingResult result;
-        if constexpr (std::is_same_v<TID, TypeId>)
-            result = subtyping.isSubtype(subTy, superTy, constraint->scope);
-        else if constexpr (std::is_same_v<TID, TypePackId>)
-            result = subtyping.isSubtype(subTy, superTy, constraint->scope, {});
-
-        auto unifierResult = stu.dispatchConstraints(constraint, std::move(result.assumedConstraints));
-
-        for (auto& cv : unifierResult.outstandingConstraints)
-        {
-            auto newConstraint = FFlag::DebugLuauCyclicRequireTypeInference
-                ? pushConstraint(constraint->scope, constraint->location, std::move(cv), constraint->moduleName)
-                : DEPRECATED_pushConstraint(constraint->scope, constraint->location, std::move(cv));
-            inheritBlocks(constraint, newConstraint);
-        }
-
-        for (const auto& [ty, newUpperBounds] : unifierResult.upperBoundContributors)
-        {
-            auto& upperBounds = upperBoundContributors[ty];
-            upperBounds.insert(upperBounds.end(), newUpperBounds.begin(), newUpperBounds.end());
-        }
-
-        switch (unifierResult.unified)
-        {
-        case UnifyResult::OccursCheckFailed:
-            if (FFlag::DebugLuauCyclicRequireTypeInference)
-                reportError(OccursCheckFailed{}, constraint->location, *constraint->moduleName);
-            else
-                DEPRECATED_reportError(OccursCheckFailed{}, constraint->location);
-            return false;
-        case UnifyResult::TooComplex:
-            if (FFlag::DebugLuauCyclicRequireTypeInference)
-                reportError(UnificationTooComplex{}, constraint->location, *constraint->moduleName);
-            else
-                DEPRECATED_reportError(UnificationTooComplex{}, constraint->location);
-            return false;
-        case UnifyResult::Ok:
-        default:
-            return true;
-        }
+    case UnifyResult::OccursCheckFailed:
+        if (FFlag::LuauCyclicRequireTypeInference)
+            reportError(OccursCheckFailed{}, constraint->location, *constraint->moduleName);
+        else
+            DEPRECATED_reportError(OccursCheckFailed{}, constraint->location);
+        return false;
+    case UnifyResult::TooComplex:
+        if (FFlag::LuauCyclicRequireTypeInference)
+            reportError(UnificationTooComplex{}, constraint->location, *constraint->moduleName);
+        else
+            DEPRECATED_reportError(UnificationTooComplex{}, constraint->location);
+        return false;
+    case UnifyResult::Ok:
+    default:
+        return true;
     }
 }
 
@@ -3899,7 +3860,7 @@ void ConstraintSolver::inheritBlocks(NotNull<const Constraint> source, NotNull<c
 
 void ConstraintSolver::unblock(TypeId ty, Location location)
 {
-    DenseHashSet<TypeId> seen{nullptr};
+    DenseHashSet<TypeId> seen;
 
     TypeId progressed = ty;
     while (true)
@@ -3932,7 +3893,12 @@ void ConstraintSolver::unblock(TypePackId progressed, Location)
     return cgraph->unblockTypeOrPack(progressed);
 }
 
-void ConstraintSolver::reproduceConstraints(NotNull<Scope> scope, const Location& location, const Substitution& subst, const std::shared_ptr<ModuleName>& moduleName)
+void ConstraintSolver::reproduceConstraints(
+    NotNull<Scope> scope,
+    const Location& location,
+    const Substitution& subst,
+    const std::shared_ptr<ModuleName>& moduleName
+)
 {
     for (auto [_, newTy] : subst.newTypes)
     {
@@ -3990,8 +3956,15 @@ bool ConstraintSolver::isBlocked(TypePackId tp) const
     return nullptr != get<BlockedTypePack>(tp);
 }
 
-NotNull<Constraint> ConstraintSolver::pushConstraint(NotNull<Scope> scope, const Location& location, ConstraintV cv, std::shared_ptr<ModuleName> moduleName)
+NotNull<Constraint> ConstraintSolver::pushConstraint(
+    NotNull<Scope> scope,
+    const Location& location,
+    ConstraintV cv,
+    std::shared_ptr<ModuleName> moduleName
+)
 {
+    LUAU_ASSERT(FFlag::LuauCyclicRequireTypeInference);
+
     std::optional<SubtypeConstraintRecord> scr;
     if (auto sc = cv.get_if<SubtypeConstraint>())
         scr.emplace(SubtypeConstraintRecord{sc->subType, sc->superType, SubtypingVariance::Covariant});
@@ -4026,6 +3999,7 @@ NotNull<Constraint> ConstraintSolver::pushConstraint(NotNull<Scope> scope, const
 
 NotNull<Constraint> ConstraintSolver::DEPRECATED_pushConstraint(NotNull<Scope> scope, const Location& location, ConstraintV cv)
 {
+    LUAU_ASSERT(!FFlag::LuauCyclicRequireTypeInference);
     std::optional<SubtypeConstraintRecord> scr;
     if (auto sc = cv.get_if<SubtypeConstraint>())
         scr.emplace(SubtypeConstraintRecord{sc->subType, sc->superType, SubtypingVariance::Covariant});
@@ -4137,7 +4111,9 @@ TypeId ConstraintSolver::resolveModule(const ModuleInfo& info, const Location& l
     std::optional<TypeId> moduleType = first(modulePack);
     if (!moduleType)
     {
-        reportError(IllegalRequire{module->humanReadableName, "Module does not return exactly 1 value. It cannot be required."}, location, moduleName);
+        reportError(
+            IllegalRequire{module->humanReadableName, "Module does not return exactly 1 value. It cannot be required."}, location, moduleName
+        );
         return builtinTypes->errorType;
     }
 
@@ -4146,24 +4122,28 @@ TypeId ConstraintSolver::resolveModule(const ModuleInfo& info, const Location& l
 
 void ConstraintSolver::reportError(TypeErrorData&& data, const Location& location, const ModuleName& errorModule)
 {
+    LUAU_ASSERT(FFlag::LuauCyclicRequireTypeInference);
     errors.emplace_back(location, std::move(data));
     errors.back().moduleName = errorModule.empty() ? *representativeModuleName : errorModule;
 }
 
 void ConstraintSolver::DEPRECATED_reportError(TypeErrorData&& data, const Location& location)
 {
+    LUAU_ASSERT(!FFlag::LuauCyclicRequireTypeInference);
     errors.emplace_back(location, std::move(data));
     errors.back().moduleName = module->name;
 }
 
 void ConstraintSolver::DEPRECATED_reportError(TypeError e)
 {
+    LUAU_ASSERT(!FFlag::LuauCyclicRequireTypeInference);
     errors.emplace_back(std::move(e));
     errors.back().moduleName = module->name;
 }
 
 void ConstraintSolver::DEPRECATED_reportError(TypeError e, const ModuleName& errorModule)
 {
+    LUAU_ASSERT(!FFlag::LuauCyclicRequireTypeInference);
     errors.emplace_back(std::move(e));
     errors.back().moduleName = errorModule.empty() ? *representativeModuleName : errorModule;
 }
@@ -4221,7 +4201,7 @@ TypePackId ConstraintSolver::anyifyModuleReturnTypePackGenerics(TypePackId tp)
 
 LUAU_NOINLINE void ConstraintSolver::throwTimeLimitError() const
 {
-    if (FFlag::DebugLuauCyclicRequireTypeInference)
+    if (FFlag::LuauCyclicRequireTypeInference)
         throw TimeLimitError(*representativeModuleName);
     else
         throw TimeLimitError(module->name);
@@ -4229,7 +4209,7 @@ LUAU_NOINLINE void ConstraintSolver::throwTimeLimitError() const
 
 LUAU_NOINLINE void ConstraintSolver::throwUserCancelError() const
 {
-    if (FFlag::DebugLuauCyclicRequireTypeInference)
+    if (FFlag::LuauCyclicRequireTypeInference)
         throw UserCancelError(*representativeModuleName);
     else
         throw UserCancelError(module->name);

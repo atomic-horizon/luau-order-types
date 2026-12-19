@@ -32,6 +32,7 @@ inline bool isBlockTerminator(IrCmd cmd)
     case IrCmd::JUMP_IF_FALSY:
     case IrCmd::JUMP_EQ_TAG:
     case IrCmd::JUMP_CMP_INT:
+    case IrCmd::JUMP_CMP_INT64:
     case IrCmd::JUMP_EQ_POINTER:
     case IrCmd::JUMP_CMP_NUM:
     case IrCmd::JUMP_CMP_FLOAT:
@@ -63,6 +64,7 @@ inline bool isNonTerminatingJump(IrCmd cmd)
     case IrCmd::CHECK_READONLY:
     case IrCmd::CHECK_NO_METATABLE:
     case IrCmd::CHECK_SAFE_ENV:
+    case IrCmd::CHECK_YIELDABLE:
     case IrCmd::CHECK_ARRAY_SIZE:
     case IrCmd::CHECK_SLOT_MATCH:
     case IrCmd::CHECK_NODE_NO_NEXT:
@@ -104,6 +106,8 @@ inline bool canInvalidateSafeEnv(IrCmd cmd)
     case IrCmd::FALLBACK_SETTABLEKS:
     case IrCmd::FALLBACK_NAMECALL:
     case IrCmd::FALLBACK_FORGPREP:
+    case IrCmd::INVOKE_FASTPCALL:
+    case IrCmd::INVOKE_NAMECALL:
         return true;
     default:
         break;
@@ -120,7 +124,11 @@ inline bool isPseudo(IrCmd cmd)
 
 inline bool hasSideEffects(IrCmd cmd)
 {
-    if (cmd == IrCmd::INVOKE_FASTCALL)
+    // Return a value but also write VM registers
+    if (cmd == IrCmd::INVOKE_FASTCALL || cmd == IrCmd::CALL_ATOMIC_GC_GATED)
+        return true;
+
+    if (cmd == IrCmd::CMP_ANY)
         return true;
 
     if (isPseudo(cmd))
@@ -205,6 +213,12 @@ bool isCustomUserdataBytecodeType(uint8_t ty);
 // Check that 'ty' is 'expected' or 'any'
 bool isExpectedOrUnknownBytecodeType(uint8_t ty, LuauBytecodeType expected);
 
+// Tag recorded at runtime on the register at the bytecode instruction
+LuauBytecodeType getTagFeedback(const IrFunction& function, int pcpos, int reg);
+
+// Userdata recorded at runtime on the register at the bytecode instruction
+std::optional<BytecodeUserdataFeedback> getUserdataFeedback(const IrFunction& function, int pcpos, int reg);
+
 HostMetamethod tmToHostMetamethod(int tm);
 
 // Manually add or remove use of an operand
@@ -236,6 +250,8 @@ void applySubstitutions(IrFunction& function, IrInst& inst);
 
 // Compare numbers using IR condition value
 bool compare(double a, double b, IrCondition cond);
+bool compare(int a, int b, IrCondition cond);
+bool compare(int64_t a, int64_t b, IrCondition cond);
 
 // Perform constant folding on instruction at index
 // For most instructions, successful folding results in a IrCmd::SUBSTITUTE
